@@ -16,7 +16,14 @@ import {
   type SynthesisInputsUsed,
   type TokenUsage,
 } from "@/lib/api";
-import { isJobDeletable } from "@/lib/job-display";
+import { getApiBaseUrl } from "@/lib/api-base";
+import { isDemoMode } from "@/lib/demo-mode";
+import { isJobDeletable, isPartial, formatWhen } from "@/lib/job-display";
+import { DecisionUsage, ReportDecision } from "@/components/ReportDecision";
+import {
+  GOAL_LABELS, goalOf, resultLabel, weightsFromPayload,
+  type ArmMeans, type Cohort, type Comparison, type Metric, type PairedInterval,
+} from "@/lib/experiment";
 import { jobVariantImageUrl } from "@/lib/job-images";
 
 type ReportJson = Record<string, unknown>;
@@ -58,7 +65,7 @@ function formatPersonaEvalLine(row: PersonaEvalRow): string {
   const bucket = row.bucket ? String(row.bucket) : "";
   const winner = row.winner ? String(row.winner) : "";
   const reason = String(row.reason ?? "").trim();
-  const tag = [bucket, winner ? `안 ${winner}` : ""].filter(Boolean).join(" · ");
+  const tag = [bucket, winner ? resultLabel(winner) : ""].filter(Boolean).join(" · ");
   return tag ? `【${tag}】 ${reason}` : reason || "—";
 }
 
@@ -69,14 +76,14 @@ function parseSynthesisContent(block: SynthesisBlock | null): SynthesisContent |
 
 type OverallStats = {
   count: number;
-  win_rate: { A: number; B: number };
+  win_rate: { A: number; B: number; tie: number };
   avg_score: { A: number; B: number };
   avg_confidence: number;
 };
 
 type BucketSummary = {
   count: number;
-  win_rate: { A: number; B: number };
+  win_rate: { A: number; B: number; tie: number };
   avg_score: { A: number; B: number };
   avg_confidence: number;
 };
@@ -97,10 +104,10 @@ function parseOverall(report: Record<string, unknown>): OverallStats | null {
   const sa = Number(avg.A);
   const sb = Number(avg.B);
   const conf = Number(overall.avg_confidence);
-  if (!Number.isFinite(count)) return null;
+  if (![count, wa, wb, sa, sb].every(Number.isFinite)) return null;
   return {
     count,
-    win_rate: { A: wa, B: wb },
+    win_rate: { A: wa, B: wb, tie: Number(win.tie ?? 0) },
     avg_score: { A: sa, B: sb },
     avg_confidence: Number.isFinite(conf) ? conf : 0,
   };
@@ -119,7 +126,13 @@ function parseTokenUsage(raw: unknown): TokenUsage | null {
     prompt_tokens: prompt,
     completion_tokens: completion,
     total_tokens: total,
-    task_count: Number.isFinite(evalCalls) ? evalCalls : undefined,
+    http_attempted: typeof raw.http_attempted === "number" ? raw.http_attempted : undefined,
+    http_succeeded: typeof raw.http_succeeded === "number" ? raw.http_succeeded : undefined,
+    http_failed: typeof raw.http_failed === "number" ? raw.http_failed : undefined,
+    http_unsent: typeof raw.http_unsent === "number" ? raw.http_unsent : undefined,
+    http_unknown: typeof raw.http_unknown === "number" ? raw.http_unknown : undefined,
+    http_pending: typeof raw.http_pending === "number" ? raw.http_pending : undefined,
+    task_count: typeof raw.task_count === "number" ? raw.task_count : undefined,
     llm_call_count: Number.isFinite(llmCalls) ? llmCalls : undefined,
     eval_call_count: Number.isFinite(evalCalls) ? evalCalls : undefined,
     synthesis_call_count: Number.isFinite(synCalls) ? synCalls : undefined,
@@ -277,7 +290,7 @@ function JobProgressPanel({ progress }: { progress: JobProgress }) {
         </p>
       ) : null}
       <p className="muted" style={{ margin: "10px 0 0", fontSize: 11 }}>
-        진행 표시와 예상 시간은 약 3초 간격으로 갱신됩니다. 예상 시간은 현재 속도 기준이며 병렬·재시도에 따라 달라질 수 있습니다.
+        진행 상황은 자동으로 갱신됩니다. 남은 시간은 처리 속도와 동시 요청 수에 따라 달라집니다.
       </p>
     </div>
   );
@@ -304,29 +317,31 @@ export default function JobDetailPage() {
     setRefreshKey((k) => k + 1);
   }, []);
 
-  const jobRef = useRef<JobRow | null>(null);
-  jobRef.current = job;
+  const requestSeq = useRef(0);
 
   const loadJob = useCallback(
     async (reset: boolean) => {
       if (!idStr) return;
+      const seq = ++requestSeq.current;
       if (reset) {
         setErr(null);
         setReport(null);
       }
       try {
         const j = await apiGet<JobRow>(`/jobs/${idStr}`);
+        if (seq !== requestSeq.current) return;
+        setErr(null);
         setJob(j);
         if (j.status === "completed") {
           try {
             const r = await apiGet<ReportJson>(`/jobs/${idStr}/report`);
-            setReport(r);
-          } catch {
-            if (reset) setReport(null);
+            if (seq === requestSeq.current) setReport(r);
+          } catch (e) {
+            if (seq === requestSeq.current) setErr(e instanceof Error ? e.message : String(e));
           }
         }
       } catch (e: unknown) {
-        if (!reset) return;
+        if (!reset || seq !== requestSeq.current) return;
         setErr(e instanceof Error ? e.message : String(e));
       }
     },
@@ -339,15 +354,36 @@ export default function JobDetailPage() {
     return undefined;
   }, [idStr, refreshKey, loadJob]);
 
+  const tracking = !!job && ["preparing", "pending", "running"].includes(job.status);
   useEffect(() => {
-    if (!idStr) return undefined;
-    const id = window.setInterval(() => {
-      const j = jobRef.current;
-      if (!j || !["preparing", "pending", "running"].includes(j.status)) return;
-      void loadJob(false);
-    }, 3500);
-    return () => window.clearInterval(id);
-  }, [idStr, loadJob]);
+    if (!idStr || !tracking) return;
+    let stream: EventSource | undefined;
+    let fallback: number | undefined;
+    function startFallback() {
+      stream?.close();
+      fallback ??= window.setInterval(() => void loadJob(false), 3500);
+    }
+    if (isDemoMode() || typeof EventSource === "undefined") {
+      startFallback();
+    } else {
+      stream = new EventSource(`${getApiBaseUrl()}/jobs/${idStr}/events`);
+      stream.onmessage = ({ data }) => {
+        if (data === "missing") {
+          stream?.close();
+          setJob(null);
+          setErr("작업을 찾을 수 없습니다.");
+          return;
+        }
+        if (["completed", "failed"].includes(data)) startFallback();
+        void loadJob(false);
+      };
+      stream.onerror = startFallback;
+    }
+    return () => {
+      stream?.close();
+      window.clearInterval(fallback);
+    };
+  }, [tracking, idStr, loadJob]);
 
   useEffect(() => {
     setSynthLlmInitialized(false);
@@ -422,9 +458,9 @@ export default function JobDetailPage() {
 
   const reportSection = extractReportBlob(report);
   const overall = reportSection ? parseOverall(reportSection) : null;
-  const finalWinner =
+  const reportedWinner =
     reportSection && typeof reportSection.final_winner === "string" ? reportSection.final_winner : null;
-  const keyReasons = Array.isArray(reportSection?.key_reasons)
+  const savedReasons = Array.isArray(reportSection?.key_reasons)
     ? (reportSection.key_reasons as unknown[]).filter((x): x is string => typeof x === "string")
     : [];
   const conditional = Array.isArray(reportSection?.conditional_recommendation)
@@ -450,9 +486,15 @@ export default function JobDetailPage() {
         ? (campaign.copy_b as string)
         : "";
   const payloadParsed = parseJobPayload(typeof job?.payload_json === "string" ? job.payload_json : undefined);
+  const partial = report?.partial === true || Boolean(job && isPartial(job)) || Number(funnelFlow?.failed_personas) > 0;
+  const finalWinner = partial ? "inconclusive" : reportedWinner;
+  const outdatedRecommendation = partial && (reportedWinner === "A" || reportedWinner === "B");
+  const keyReasons = outdatedRecommendation ? [] : savedReasons;
+  const goal = goalOf(reportSection?.primary_metric ?? payloadParsed?.primary_metric);
+  const cohort = (report?.cohort ?? payloadParsed?.cohort) as Cohort | undefined;
   const evalLlmDefaults = jobLlmDefaults(payloadParsed);
   const synthesisBlock = parseSynthesis(report);
-  const synthesisContent = parseSynthesisContent(synthesisBlock);
+  const synthesisContent = outdatedRecommendation ? null : parseSynthesisContent(synthesisBlock);
   const synthesisInputsUsed = parseSynthesisInputsUsed(synthesisBlock);
   const [partialEvalPreview, setPartialEvalPreview] = useState<{
     rows: PersonaEvalRow[];
@@ -479,7 +521,7 @@ export default function JobDetailPage() {
       cancelled = true;
     };
   }, [idStr, job?.status, synthesisInputsUsed?.persona_evaluations?.length]);
-  const reportLlmUsage =
+  const reportLlmUsage: TokenUsage | null =
     resolveReportLlmUsage(report, job) ??
     (overall
       ? {
@@ -499,10 +541,15 @@ export default function JobDetailPage() {
 
   const showImgA = payloadHasImage(payloadParsed, "image_a");
   const showImgB = payloadHasImage(payloadParsed, "image_b");
-  const runtimeSec =
-    isRecord(report?.runtime) && typeof report.runtime.elapsed_sec === "number"
-      ? report.runtime.elapsed_sec
-      : null;
+  const runtime = isRecord(report?.runtime) ? report.runtime : {};
+  const durations = [
+    ["전체", runtime.total_sec],
+    ["검색", runtime.retrieval_sec],
+    ["대기", runtime.queue_sec],
+    ["평가", runtime.evaluation_sec],
+    ["집계", runtime.elapsed_sec],
+  ].flatMap(([label, seconds]) => typeof seconds === "number"
+    ? [`${label} ${seconds < 0.001 ? "0.001초 미만" : seconds.toFixed(3) + "초"}`] : []);
 
   const winnerIsB = finalWinner === "B";
   const winnerIsA = finalWinner === "A";
@@ -534,6 +581,9 @@ export default function JobDetailPage() {
               <h1>통계 리포트</h1>
             </div>
             <div className="report-actions">
+              {!isDemoMode() && !!job.progress?.tasks.total && (
+                <Link href={`/jobs/new?fromJob=${idStr}`} className="btn secondary">같은 표본으로 재검증</Link>
+              )}
               <button type="button" className="btn secondary" onClick={() => downloadJson(`job-${idStr}-report.json`, report)}>
                 <span className="material-symbols-outlined" style={{ fontSize: 18, verticalAlign: "middle", marginRight: 6 }}>
                   download
@@ -600,6 +650,11 @@ export default function JobDetailPage() {
           실제 클릭률·구매율과 다를 수 있습니다. 근거는 점수 요약이며, 생성형 설명이 아닙니다.
         </div>
       )}
+      {payloadParsed?.evaluator === "openai_decisions" && (
+        <div className="msg" role="note">
+          OpenAI Decisions · gpt-6-luna가 각 문구의 관심·클릭 의도·구매 의도·신뢰를 판단한 확률을 0~100점으로 표시합니다.
+        </div>
+      )}
       {synthErr && <div className="msg err">{synthErr}</div>}
 
       {job?.status === "completed" && report && !overall && (
@@ -634,21 +689,25 @@ export default function JobDetailPage() {
             </span>
           </p>
           {job.error_message && <p style={{ color: "var(--error)" }}>{job.error_message}</p>}
+          {job.status === "failed" && payloadParsed?.evaluator === "openai_decisions" && (
+            <Link href={`/jobs/new?fromJob=${idStr}`}>설정을 확인하고 새 검증 준비</Link>
+          )}
+          <DecisionUsage tokens={reportLlmUsage} />
           <p style={{ color: "var(--on-surface-variant)", fontSize: 14 }}>
-            생성: {job.created_at}
-            {job.finished_at && ` · 완료: ${job.finished_at}`}
+            생성 {formatWhen(job.created_at)}
+            {job.finished_at && ` · 완료 ${formatWhen(job.finished_at)}`}
           </p>
           {job.progress && ["preparing", "pending", "running"].includes(job.status) ? (
             <JobProgressPanel progress={job.progress} />
           ) : null}
           {job.status === "preparing" && (
             <p style={{ color: "var(--on-surface-variant)", marginBottom: 0 }}>
-              API가 페르소나를 벡터DB에서 찾아 태스크를 붙이는 중입니다. 완료되면 대기 상태로 바뀌며, 이 페이지를 새로고침해 확인할 수 있습니다.
+              {payloadParsed?.cohort_job_id ? "기존 표본을 불러오고 있습니다." : "필터에 맞는 페르소나를 찾고 있습니다."}
             </p>
           )}
           {(job.status === "pending" || job.status === "running") && (
             <p style={{ color: "var(--on-surface-variant)", marginBottom: 0 }}>
-              워커가 처리 중이면 완료 후 이 페이지를 새로고침하거나 위의 다시 불러오기를 사용하세요.
+              평가가 끝나면 이 화면에 결과가 자동으로 표시됩니다.
             </p>
           )}
           {job.status === "completed" && !report && !err && (
@@ -664,6 +723,22 @@ export default function JobDetailPage() {
 
       {job?.status === "completed" && overall && report && (
         <>
+          <ReportDecision
+            winner={finalWinner}
+            goal={goal}
+            count={overall.count}
+            tieRate={overall.win_rate.tie}
+            partial={partial}
+            failed={Number(funnelFlow?.failed_personas ?? 0)}
+            requested={Number(funnelFlow?.requested_personas ?? 0)}
+            reason={outdatedRecommendation ? "일부 평가가 실패해 이전 추천을 보류합니다." :
+              typeof reportSection?.decision_reason === "string" ? reportSection.decision_reason : undefined}
+            interval={reportSection?.paired_interval as PairedInterval | undefined}
+            cohort={cohort}
+            comparison={report.comparison as Comparison | undefined}
+            means={reportSection?.metric_means as Record<Metric, ArmMeans> | undefined}
+            weights={weightsFromPayload(reportSection?.metric_weights)}
+          />
           <div className="report-metrics-row">
             <div className={`report-metric-card${winnerIsA ? " report-metric-card--winner" : ""}`}>
               {winnerIsA && <div className="report-winner-ribbon">WINNER</div>}
@@ -677,7 +752,7 @@ export default function JobDetailPage() {
                 </span>
               </div>
               <div>
-                <p className="report-metric-stat-label">평균 가중 점수</p>
+                <p className="report-metric-stat-label">{GOAL_LABELS[goal]} 평균</p>
                 <div className="report-metric-big">
                   <span className="report-metric-big-num">{overall.avg_score.A.toFixed(2)}</span>
                   <span className="report-metric-sub">승률 {formatPct(overall.win_rate.A, 1)}</span>
@@ -699,11 +774,11 @@ export default function JobDetailPage() {
                   <h3>안 B (비교)</h3>
                 </div>
                 <span className="material-symbols-outlined" style={{ color: "var(--primary)", fontVariationSettings: '"FILL" 1' }}>
-                  stars
+                  info
                 </span>
               </div>
               <div>
-                <p className="report-metric-stat-label">평균 가중 점수</p>
+                <p className="report-metric-stat-label">{GOAL_LABELS[goal]} 평균</p>
                 <div className="report-metric-big">
                   <span className={`report-metric-big-num${winnerIsB ? " report-metric-big-num--winner" : ""}`}>
                     {overall.avg_score.B.toFixed(2)}
@@ -713,7 +788,7 @@ export default function JobDetailPage() {
                 {improvement && (
                   <p className="report-improve-row">
                     <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
-                      trending_up
+                      {overall.avg_score.B > overall.avg_score.A ? "trending_up" : overall.avg_score.B < overall.avg_score.A ? "trending_down" : "trending_flat"}
                     </span>
                     기준 대비 점수 {improvement}
                   </p>
@@ -729,32 +804,18 @@ export default function JobDetailPage() {
                 <span className="material-symbols-outlined">token</span>
               </div>
               <div>
-                <h4>{payloadParsed?.evaluator === "laya" ? "LAYA 평가 사용량" : "LLM 사용량"}</h4>
+                <h4>{payloadParsed?.evaluator === "openai_decisions" ? "Decisions 사용량" : "평가 사용량"}</h4>
                 <p className="report-usage-stat">
-                  호출{" "}
-                  <strong>
-                    {Number(reportLlmUsage?.llm_call_count ?? reportLlmUsage?.task_count ?? 0).toLocaleString()}
-                  </strong>
-                  {payloadParsed?.evaluator === "laya" ? "건" : "회"}
-                  {reportLlmUsage?.eval_call_count != null ? (
-                    <span className="report-usage-sub">
-                      {" "}
-                      (페르소나 평가 {reportLlmUsage.eval_call_count.toLocaleString()}
-                      {reportLlmUsage.synthesis_call_count
-                        ? ` · 종합 분석 ${reportLlmUsage.synthesis_call_count.toLocaleString()}`
-                        : ""}
-                      )
-                    </span>
-                  ) : null}
+                  평가 완료 <strong>{overall.count}명</strong>
+                  {reportLlmUsage?.synthesis_call_count
+                    ? ` · 종합 분석 ${reportLlmUsage.synthesis_call_count}회`
+                    : ""}
                 </p>
+                <DecisionUsage tokens={reportLlmUsage} />
                 <p className="report-usage-stat muted" style={{ margin: "6px 0 0", fontSize: 13 }}>
-                  토큰 prompt{" "}
-                  <span className="mono-cell">{Number(reportLlmUsage?.prompt_tokens ?? 0).toLocaleString()}</span>
-                  {" · "}
-                  completion{" "}
-                  <span className="mono-cell">{Number(reportLlmUsage?.completion_tokens ?? 0).toLocaleString()}</span>
-                  {" · "}
-                  total <strong>{Number(reportLlmUsage?.total_tokens ?? 0).toLocaleString()}</strong>
+                  입력 {Number(reportLlmUsage?.prompt_tokens ?? 0).toLocaleString()} · 출력{" "}
+                  {Number(reportLlmUsage?.completion_tokens ?? 0).toLocaleString()} · 누적{" "}
+                  <strong>{Number(reportLlmUsage?.total_tokens ?? 0).toLocaleString()}토큰</strong>
                 </p>
                 {Number(reportLlmUsage?.total_tokens ?? 0) === 0 &&
                 Number(reportLlmUsage?.llm_call_count ?? reportLlmUsage?.task_count ?? 0) > 0 ? (
@@ -767,15 +828,15 @@ export default function JobDetailPage() {
 
             <div className="report-confidence-card">
               <div className="report-confidence-ring">
-                <span>{confPct.toFixed(0)}%</span>
+                <span>{confPct.toFixed(1)}점</span>
               </div>
               <div className="report-confidence-heading">
-                <h4>평균 신뢰도</h4>
+                <h4>평균 절대 점수 차이</h4>
                 <span className="field-help-wrap">
                   <button
                     type="button"
                     className="field-help-btn"
-                    aria-label="평균 신뢰도 설명 보기"
+                    aria-label="평균 절대 점수 차이 설명 보기"
                   >
                     <span className="material-symbols-outlined" aria-hidden>
                       help
@@ -783,19 +844,10 @@ export default function JobDetailPage() {
                   </button>
                   <div className="field-help-tooltip field-help-tooltip--report" role="tooltip">
                     <p>
-                      <strong>계산:</strong> 페르소나마다 A/B{" "}
-                      <strong>가중 점수 차이</strong>(절댓값)를 0~100 점 스케일에서 최대 100으로 나눠 0~1로 둔 값을
-                      개별 신뢰도로 쓰고, 표본 전체에서 그 <strong>산술평균</strong>을 구한 뒤 여기서는 %로
-                      표시합니다.
+                      각 페르소나에서 두 안의 주 지표 점수 차이를 절댓값으로 구해 평균했습니다.
+                      어느 쪽을 선택했는지와 관계없이 점수 차이가 크면 이 값도 커집니다.
                     </p>
-                    <p>
-                      <strong>해석:</strong> 숫자가 클수록 많은 페르소나에서 두 안의 점수가 서로{" "}
-                      <strong>덜 비슷하게</strong> 갈렸다는 뜻입니다. 최종 추천 Variant와 별개의 보조 참고치입니다.
-                    </p>
-                    <p className="field-help-tooltip-note">
-                      통계적 유의성(p값)·모형 불확실성을 의미하지 않습니다. 승률·평균 가중 점수·근거 문장과 함께
-                      보시면 됩니다.
-                    </p>
+                    <p className="field-help-tooltip-note">이 값으로 통계적 유의성이나 예측 정확도를 판단할 수 없습니다.</p>
                   </div>
                 </span>
               </div>
@@ -803,11 +855,16 @@ export default function JobDetailPage() {
           </div>
 
           <div className="report-synthesis-card">
-            <h3>종합 분석</h3>
+            {payloadParsed?.evaluator === "openai_decisions" && keyReasons.length > 0 && (
+              <>
+                <h3>평가 요약</h3>
+                <p>{keyReasons[0]}</p>
+                {keyReasons[1] && <p className="muted">{keyReasons[1]}</p>}
+              </>
+            )}
+            <h3>{payloadParsed?.evaluator === "openai_decisions" ? "추가 종합 분석 (선택)" : "종합 분석"}</h3>
             <p className="section-sub muted" style={{ marginTop: 0 }}>
-              집계 수치·핵심 인사이트와 함께 partial.jsonl의 페르소나별 평가 전체 표본(reason 포함)을 LLM에 넘깁니다.
-              종합 분석만 다른 모델을 쓸 수
-              있습니다.
+              집계 결과와 페르소나별 평가를 선택한 모델에 전달합니다. 입력 한도를 넘으면 일부 표본이 제외됩니다.
               {showImgA || showImgB
                 ? " 이 작업은 안 A·B 이미지를 종합 분석 LLM에도 첨부합니다(비전 지원 모델 필요)."
                 : ""}{" "}
@@ -842,7 +899,7 @@ export default function JobDetailPage() {
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center", marginBottom: 16 }}>
                 <button type="button" className="btn secondary" disabled={synthLoading} onClick={resetSynthLlmToEval}>
-                  평가와 동일
+                  {payloadParsed?.evaluator === "openai_decisions" ? "기본 분석 모델" : "평가와 동일"}
                 </button>
                 <button type="button" className="btn" disabled={synthLoading} onClick={() => void onSynthesize()}>
                   <span
@@ -972,7 +1029,7 @@ export default function JobDetailPage() {
                 {synthesisInputsUsed?.aggregation?.final_winner || finalWinner ? (
                   <>
                     {" "}
-                    · 최종 추천 Variant {String(synthesisInputsUsed?.aggregation?.final_winner ?? finalWinner)}
+                    · 판정 {resultLabel(finalWinner ?? synthesisInputsUsed?.aggregation?.final_winner)}
                   </>
                 ) : null}
                 {overall?.count != null ? <> · 표본 {overall.count}건</> : null}
@@ -1037,10 +1094,9 @@ export default function JobDetailPage() {
           </div>
 
           <div className="report-section-card">
-            <h3>연령 버킷별 요약</h3>
+            <h3>연령대별 요약</h3>
             <p className="section-sub">
-              각 버킷에서 <strong>우세 판정(승률)</strong> 비율을 100% 스택 막대로 표시했습니다. 표의 승률·최종 추천과 같은
-              기준입니다.
+              {GOAL_LABELS[goal]} 기준으로 A와 B가 각각 앞선 비율과 무승부 비율을 표시합니다.
             </p>
             <div className="report-legend">
               <div className="report-legend-item">
@@ -1051,6 +1107,11 @@ export default function JobDetailPage() {
                 <span className="report-legend-dot report-legend-dot--b" />
                 Variant B
               </div>
+              {overall.win_rate.tie > 0 && (
+                <div className="report-legend-item">
+                  <span className="report-legend-dot report-legend-dot--tie" />무승부
+                </div>
+              )}
             </div>
             <div className="bucket-bars">
               {BUCKET_ORDER.map((bucket) => {
@@ -1058,7 +1119,9 @@ export default function JobDetailPage() {
                 if (!s || typeof s.count !== "number" || s.count <= 0) return null;
                 let wrA = Number(s.win_rate?.A);
                 let wrB = Number(s.win_rate?.B);
-                if (Number.isFinite(wrA) && Number.isFinite(wrB) && (wrA > 1 || wrB > 1)) {
+                let tie = Number(s.win_rate?.tie ?? 0);
+                if (Number.isFinite(wrA) && Number.isFinite(wrB) && (wrA > 1 || wrB > 1 || tie > 1)) {
+                  tie /= 100;
                   wrA /= 100;
                   wrB /= 100;
                 }
@@ -1069,12 +1132,12 @@ export default function JobDetailPage() {
                   wrB >= 0 &&
                   wrA <= 1 &&
                   wrB <= 1 &&
-                  Math.abs(wrA + wrB - 1) < 0.02;
+                  tie >= 0 && tie <= 1 && Math.abs(wrA + wrB + tie - 1) < 0.02;
                 let normA: number;
                 let normB: number;
                 let barMode: "win" | "score_share" = "win";
                 if (winOk) {
-                  const sumW = wrA + wrB;
+                  const sumW = wrA + wrB + tie;
                   normA = sumW > 0 ? (wrA / sumW) * 100 : 50;
                   normB = sumW > 0 ? (wrB / sumW) * 100 : 50;
                 } else {
@@ -1085,7 +1148,8 @@ export default function JobDetailPage() {
                   normA = t > 0 ? (a / t) * 100 : 50;
                   normB = t > 0 ? (b / t) * 100 : 50;
                 }
-                const label = BUCKET_LABEL[bucket] ?? bucket;
+                const range = cohort?.age_ranges?.[bucket];
+                const label = range ? (range[0] === range[1] ? `${range[0]}세` : `${range[0]}~${range[1]}세`) : BUCKET_LABEL[bucket] ?? bucket;
                 const avgA = s.avg_score?.A;
                 const avgB = s.avg_score?.B;
                 const scoreHint =
@@ -1093,7 +1157,7 @@ export default function JobDetailPage() {
                   typeof avgB === "number" &&
                   Number.isFinite(avgA) &&
                   Number.isFinite(avgB)
-                    ? ` · 평균 가중 점수 A ${avgA.toFixed(1)} / B ${avgB.toFixed(1)}`
+                    ? ` · ${GOAL_LABELS[goal]} 평균 A ${avgA.toFixed(1)} / B ${avgB.toFixed(1)}`
                     : "";
                 const tipA =
                   barMode === "win"
@@ -1108,16 +1172,21 @@ export default function JobDetailPage() {
                     <strong>{label}</strong>
                     <div
                       className="bucket-bar-track"
-                      style={{ gridTemplateColumns: `${normA}fr ${normB}fr` }}
+                      style={{ gridTemplateColumns: `${normA}fr ${winOk ? tie * 100 : 0}fr ${normB}fr` }}
                     >
                       <div className="bucket-bar-seg bucket-bar-seg--a" title={tipA}>
                         {normA >= 12 ? "A" : null}
+                      </div>
+                      <div className="bucket-bar-seg bucket-bar-seg--tie" title={`무승부 ${formatPct(tie)}`}>
+                        {winOk && tie >= 0.2 ? "무승부" : null}
                       </div>
                       <div className="bucket-bar-seg bucket-bar-seg--b" title={tipB}>
                         {normB >= 12 ? "B" : null}
                       </div>
                     </div>
-                    <span className="bucket-bar-meta">n={s.count}</span>
+                    <span className="bucket-bar-meta">
+                      {s.count}명 · {winOk ? `A ${formatPct(wrA)} · B ${formatPct(wrB)}${tie > 0 ? " · 무승부 " + formatPct(tie) : ""}` : "가중 점수 비중"}
+                    </span>
                   </div>
                 );
               })}
@@ -1131,7 +1200,7 @@ export default function JobDetailPage() {
                   <th>지표</th>
                   <th>Variant A</th>
                   <th>Variant B</th>
-                  <th>델타</th>
+                  <th>차이 (B − A)</th>
                 </tr>
               </thead>
               <tbody>
@@ -1142,7 +1211,7 @@ export default function JobDetailPage() {
                   <td className="mono-cell">—</td>
                 </tr>
                 <tr>
-                  <td>평균 가중 점수</td>
+                  <td>{GOAL_LABELS[goal]} 평균</td>
                   <td className="mono-cell">{overall.avg_score.A.toFixed(3)}</td>
                   <td className="mono-cell">{overall.avg_score.B.toFixed(3)}</td>
                   <td className="mono-cell" style={{ fontWeight: 700, color: "var(--primary)" }}>
@@ -1157,22 +1226,26 @@ export default function JobDetailPage() {
                     {formatDeltaPctPoints(overall.win_rate.A, overall.win_rate.B)}
                   </td>
                 </tr>
+                {overall.win_rate.tie > 0 && (
+                  <tr><td>무승부</td><td colSpan={3}>{formatPct(overall.win_rate.tie)}</td></tr>
+                )}
                 <tr>
-                  <td>최종 추천</td>
+                  <td>최종 판정</td>
                   <td colSpan={3} style={{ fontWeight: 700 }}>
-                    Variant {finalWinner ?? "—"} 선호
+                    {resultLabel(finalWinner)}
                   </td>
                 </tr>
               </tbody>
             </table>
             <div className="report-detail-foot">
-              집계 결과입니다. 실제 전환율이 아니라 페르소나 시뮬레이션 점수입니다.
-              {runtimeSec !== null && ` 집계 소요: ${runtimeSec.toFixed(3)}s`}
+              합성 페르소나의 평가 점수입니다. 실제 전환율과 다를 수 있습니다.
+              {durations.length > 0 && <div>{durations.join(" · ")}</div>}
               {reportLlmUsage ? (
                 <>
                   {" "}
-                  · 평가 {Number(reportLlmUsage.llm_call_count ?? reportLlmUsage.task_count ?? 0).toLocaleString()}
-                  회 · 토큰 total {Number(reportLlmUsage.total_tokens).toLocaleString()}
+                  집계 {overall.count}명
+                  {payloadParsed?.evaluator === "openai_decisions" && ` · 점수에 반영된 응답 ${overall.count * 2}건`}
+                  {" · "}총 {Number(reportLlmUsage.total_tokens).toLocaleString()}토큰
                 </>
               ) : null}
             </div>
@@ -1185,6 +1258,9 @@ export default function JobDetailPage() {
               <div className="report-detail-table-wrap" style={{ marginTop: 8 }}>
                 <table>
                   <tbody>
+                    {typeof funnelFlow?.requested_personas === "number" && (
+                      <tr><td>목표 표본</td><td className="mono-cell">{funnelFlow.requested_personas}</td></tr>
+                    )}
                     <tr>
                       <td>선정 표본</td>
                       <td className="mono-cell">{Number(funnelFlow?.selected_personas ?? 0)}</td>
@@ -1246,7 +1322,7 @@ export default function JobDetailPage() {
               <h3>핵심 인사이트</h3>
               <p className="muted" style={{ margin: "0 0 10px", fontSize: 13 }}>
                 앞 줄은 표본 전체 집계 수치, 이어서 연령대별 요약, 마지막은{" "}
-                <strong>전체 평가 표본</strong>에서 신뢰도·점수 차가 큰 순으로 고른 평가 근거입니다(각 줄에 그
+                <strong>전체 평가 표본</strong>에서 점수 차가 큰 순으로 고른 평가 근거입니다(각 줄에 그
                 페르소나가 선호한 안이 표시됩니다).
               </p>
               <div className="report-insight-body">
@@ -1266,11 +1342,11 @@ export default function JobDetailPage() {
                   ) : (
                     <p>추출된 요약 근거 문장이 없습니다. 원본 JSON에서 세부 페르소나 결과를 확인하세요.</p>
                   )}
-                  {conditional.length > 0 && (
+                  {(winnerIsA || winnerIsB) && conditional.length > 0 && (
                     <p className="muted" style={{ marginTop: 12 }}>
                       <strong>조건부 추천:</strong>{" "}
                       {conditional
-                        .map((c) => `${BUCKET_LABEL[String(c.bucket)] ?? c.bucket} → Variant ${c.winner}`)
+                        .map((c) => `${BUCKET_LABEL[String(c.bucket)] ?? c.bucket} → ${resultLabel(String(c.winner))}`)
                         .join(" · ")}
                     </p>
                   )}

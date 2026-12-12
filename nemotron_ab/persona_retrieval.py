@@ -3,6 +3,11 @@ from __future__ import annotations
 
 import os
 import random
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 from nemotron_ab.campaign_assets import payload_has_any_image
@@ -14,6 +19,7 @@ from nemotron_ab.persona_where import (
 )
 
 AGE_BUCKETS = ("20s", "30s", "40s", "50s")
+_BUCKET_QUERIES = ThreadPoolExecutor(max_workers=len(AGE_BUCKETS), thread_name_prefix="persona-search")
 
 
 def age_to_bucket(age: int) -> str | None:
@@ -62,10 +68,9 @@ def chroma_where_for_bucket(persona_filter: dict[str, Any], bucket: str) -> dict
     if bounds is None:
         return None
     lo, hi = bounds
-    clauses: list[dict[str, Any]] = [
-        {"age": {"$gte": lo}},
-        {"age": {"$lte": hi}},
-    ]
+    # The dataset stores integer ages. One indexed membership test avoids two
+    # large range scans and their intersection for every bucket.
+    clauses: list[dict[str, Any]] = [{"age": {"$in": list(range(lo, hi + 1))}}]
     sex = persona_filter.get("sex", "all")
     if sex != "all":
         clauses.append({"sex": sex})
@@ -79,21 +84,110 @@ def chroma_where_for_bucket(persona_filter: dict[str, Any], bucket: str) -> dict
         val = str(persona_filter.get(key, "") or "").strip()
         if val:
             clauses.append({key: val})
-    return {"$and": clauses}
+    return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
 
 def build_retrieval_query_text(payload: dict[str, Any]) -> str:
-    query_text = " ".join(
-        [
-            str(payload.get("context", "") or ""),
-            str(payload.get("text_a", "") or ""),
-            str(payload.get("text_b", "") or ""),
-        ]
-    ).strip()
+    """Anchor the search to the context. Demographic filters run separately."""
+    context = str(payload.get("context") or "").strip()
+    if context:
+        return context
+    variants = sorted(str(payload.get(key) or "").strip() for key in ("text_a", "text_b"))
+    query_text = " ".join(variants).strip()
     if payload_has_any_image(payload):
         suffix = "이미지 크리에이티브 포함"
         return f"{query_text} {suffix}".strip() if query_text else suffix
     return query_text
+
+
+def filtered_age_counts(path: Path, filters: dict[str, Any]) -> dict[str, int]:
+    """Count matching rows in the local, single-collection Chroma metadata store."""
+    # Use the indexed integer and string values, never deserialize whole profiles.
+    deadline = time.monotonic() + 2.0
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as conn:
+        conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 5000)
+        if conn.execute("SELECT name FROM collections").fetchall() != [("marketing_personas",)]:
+            raise ValueError("Unsupported collection layout")
+        matches = {
+            "district": district_exact_token(filters) or district_prefix_keyword(filters),
+            "province": normalize_province(filters.get("province", "")),
+            "occupation": str(filters.get("occupation_contains") or "").strip(),
+            **{key: str(filters.get(key) or "").strip() for key in _NEMOTRON_META_KEYS},
+            "sex": filters.get("sex") if filters.get("sex") != "all" else None,
+        }
+        clauses = []
+        args = []
+        for key, value in matches.items():
+            if not value:
+                continue
+            contains = key == "occupation" or (key == "district" and not district_exact_token(filters))
+            match = "instr(string_value, ?) > 0" if contains else "string_value = ?"
+            clauses.append(f"SELECT id FROM embedding_metadata WHERE key = ? AND {match}")
+            args.extend((key, value))
+        table = "embedding_metadata age"
+        if clauses:
+            # Iterate only matching IDs when the filter is selective.
+            table = f"({' INTERSECT '.join(clauses)}) matches CROSS JOIN {table} ON age.id=matches.id"
+        counts = dict.fromkeys(AGE_BUCKETS, 0)
+        args.extend((int(filters.get("age_min", 19)), int(filters.get("age_max", 59))))
+        for age, count in conn.execute(
+            f"SELECT age.int_value, COUNT(*) FROM {table} "
+            "WHERE age.key='age' AND age.int_value BETWEEN ? AND ? GROUP BY age.int_value",
+            args,
+        ):
+            bucket = age_to_bucket(age)
+            if bucket:
+                counts[bucket] += count
+        return counts
+
+
+def prepare_proportions(payload: dict[str, Any], path: Path) -> None:
+    """Fall back to the number of included ages per band if local counts are unavailable."""
+    if payload.get("sampling_mode") != "proportional":
+        return
+    filters = payload["persona_filter"]
+    metadata = payload.setdefault("cohort", {})
+    try:
+        counts = filtered_age_counts(path, filters)
+        if not sum(counts.values()):
+            raise ValueError("No matching metadata")
+    except (sqlite3.Error, OSError, ValueError):
+        metadata.pop("population_counts", None)
+        metadata["population_basis"] = "age_span"
+    else:
+        metadata.update(population_basis="filtered_db", population_counts=counts)
+
+
+def _merge_candidates(per_bucket: dict, payload: dict, limit: int) -> list[dict[str, Any]]:
+    if payload.get("sampling_mode") != "proportional":
+        return merge_rows_round_robin(per_bucket, limit)
+    metadata = payload.setdefault("cohort", {})
+    weights = metadata.get("population_counts")
+    if not weights:
+        metadata["population_basis"] = "age_span"
+        weights = {}
+        for key in AGE_BUCKETS:
+            bounds = bucket_query_age_bounds(key, payload["persona_filter"])
+            weights[key] = bounds[1] - bounds[0] + 1 if bounds else 0
+
+    # Largest remainder allocation. Reassign deficits only among non-full bands.
+    quotas = dict.fromkeys(AGE_BUCKETS, 0)
+    left = limit
+    while left > 0:
+        available = [b for b in AGE_BUCKETS if weights[b] and quotas[b] < len(per_bucket[b])]
+        if not available:
+            break
+        total = sum(weights[b] for b in available)
+        ratios = {b: divmod(left * weights[b], total) for b in available}
+        for b in available:
+            n = min(ratios[b][0], len(per_bucket[b]) - quotas[b])
+            quotas[b] += n
+            left -= n
+        for b in sorted(available, key=lambda key: ratios[key][1], reverse=True):
+            if left and quotas[b] < len(per_bucket[b]):
+                quotas[b] += 1
+                left -= 1
+    return merge_rows_round_robin({b: per_bucket[b][:quotas[b]] for b in AGE_BUCKETS}, limit)
 
 
 def clamp_retrieval_k_per_bucket(raw: Any) -> int:
@@ -170,11 +264,10 @@ def retrieve_personas_balanced_chroma(
     seed = int(payload.get("seed", 42))
     rng = random.Random(seed)
 
-    per_bucket: dict[str, list[dict[str, Any]]] = {b: [] for b in AGE_BUCKETS}
-    for bucket in AGE_BUCKETS:
+    def query_bucket(bucket: str) -> list[dict[str, Any]]:
         where = chroma_where_for_bucket(persona_filter, bucket)
         if where is None:
-            continue
+            return []
         result = collection.query(
             query_embeddings=[query_embedding],
             where=where,
@@ -194,10 +287,14 @@ def retrieve_personas_balanced_chroma(
             if not _row_passes_post_filters(row, occ_needle, district_kw):
                 continue
             bucket_rows.append(row)
-        rng.shuffle(bucket_rows)
-        per_bucket[bucket] = bucket_rows
+        return bucket_rows
 
-    merged = merge_rows_round_robin(per_bucket, max_personas)
+    # Consume in a fixed order so completion order never changes seeded sampling.
+    per_bucket = dict(zip(AGE_BUCKETS, _BUCKET_QUERIES.map(query_bucket, AGE_BUCKETS), strict=True))
+    for bucket_rows in per_bucket.values():
+        rng.shuffle(bucket_rows)
+
+    merged = _merge_candidates(per_bucket, payload, max_personas)
     if merged or not district_kw:
         return merged
 
@@ -207,8 +304,8 @@ def retrieve_personas_balanced_chroma(
     where = chroma_where_and(persona_filter)
     offset = 0
     page = 1000
-    fallback: list[dict[str, Any]] = []
-    while len(fallback) < max_personas:
+    fallback: dict[str, list[dict[str, Any]]] = {b: [] for b in AGE_BUCKETS}
+    while sum(map(len, fallback.values())) < max_personas:
         got = collection.get(where=where, limit=page, offset=offset, include=["metadatas", "documents"])
         g_ids = got.get("ids") or []
         g_docs = got.get("documents") or []
@@ -216,8 +313,6 @@ def retrieve_personas_balanced_chroma(
         if not g_metas:
             break
         for idx, meta in enumerate(g_metas):
-            if len(fallback) >= max_personas:
-                break
             row = _normalize_row(
                 meta if isinstance(meta, dict) else {},
                 g_docs[idx] if idx < len(g_docs) else "",
@@ -225,11 +320,15 @@ def retrieve_personas_balanced_chroma(
             )
             if not _row_passes_post_filters(row, occ_needle, district_kw):
                 continue
-            fallback.append(row)
+            bucket = age_to_bucket(int(row.get("age") or 0))
+            if bucket:
+                fallback[bucket].append(row)
         if len(g_metas) < page:
             break
         offset += len(g_metas)
-    return fallback[:max_personas]
+    for group in fallback.values():
+        rng.shuffle(group)
+    return _merge_candidates(fallback, payload, max_personas)
 
 
 def retrieve_personas_balanced_langchain(
@@ -270,4 +369,4 @@ def retrieve_personas_balanced_langchain(
         rng.shuffle(bucket_rows)
         per_bucket[bucket] = bucket_rows
 
-    return merge_rows_round_robin(per_bucket, max_personas)
+    return _merge_candidates(per_bucket, payload, max_personas)

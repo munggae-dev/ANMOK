@@ -47,3 +47,5 @@ data/
 .DS_Store
 .idea/
 .vscode/
+
+.nemotron-secrets/

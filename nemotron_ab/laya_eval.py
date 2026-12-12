@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from nemotron_ab.prompt_profile import truncate_persona_view
-from scripts.ab_validator import Persona, campaign_has_images, confidence_from_margin, weighted_sum
+from nemotron_ab.scoring import apply_scoring
+from scripts.ab_validator import Persona, campaign_has_images
 
 MODEL_ID = "convaiinnovations/laya-multilingual"
 SCORE_NOTE = "LAYA 모델 확률을 0~100으로 환산한 합성 평가이며, 실제 클릭률·구매율이나 한국어 정확도를 보장하지 않습니다."
@@ -119,13 +120,10 @@ def evaluate_persona_laya(
                 scores[arm][metric] = round(100 * probability)
                 probabilities[arm][metric] = round(probability, 6)
                 order_gaps[arm][metric] = round(abs(pair[0] - pair[1]), 6)
-    weighted = {arm: weighted_sum(scores[arm], metrics) for arm in ("A", "B")}
-    winner = "A" if weighted["A"] >= weighted["B"] else "B"
+    scored = apply_scoring({"scores": scores}, metrics)
+    weighted = scored["weighted_score"]
     result = {
-        "winner": winner,
-        "scores": scores,
-        "weighted_score": weighted,
-        "confidence": confidence_from_margin(weighted["A"], weighted["B"]),
+        **scored,
         "reason": f"LAYA 확률 기반 가중 점수: A {weighted['A']:.1f}, B {weighted['B']:.1f}"[
             :max_reason_chars
         ],

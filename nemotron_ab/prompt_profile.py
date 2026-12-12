@@ -158,17 +158,7 @@ def truncate_persona_view(
     *,
     suffix: str = "…",
 ) -> dict[str, Any]:
-    """페르소나 뷰의 JSON 직렬화 길이를 `max_chars` 이하로 줄인다.
-
-    전략 (필드를 통째로 버리지 않고 *내용*만 자른다):
-
-    1. 직렬화 결과가 한도 안이면 그대로 반환.
-    2. 그렇지 않으면 문자열 값 중 긴 것부터 절반씩 줄여가며 한도에 맞춘다.
-    3. 마지막까지 줄여도 초과하면, 가장 긴 문자열을 1자(+suffix) 까지 자른다.
-
-    이 절단은 dict 의 키 집합 자체를 바꾸지 않는다 — 다운스트림에서
-    필드 누락으로 분기되는 로직을 방지하기 위함.
-    """
+    """Shorten the longest strings while preserving the schema and at least one character."""
     if not isinstance(view, dict) or max_chars <= 0:
         return dict(view) if isinstance(view, dict) else {}
 
@@ -176,36 +166,14 @@ def truncate_persona_view(
     if _json_len(out) <= max_chars:
         return out
 
-    # 문자열 길이 내림차순으로 후보 정렬
-    str_keys = [k for k, v in out.items() if isinstance(v, str)]
-    str_keys.sort(key=lambda k: len(out[k]), reverse=True)
-
-    # 점진적으로 가장 긴 문자열을 절반씩 줄여간다
-    for _ in range(64):  # 안전 상한
-        if _json_len(out) <= max_chars:
-            return out
-        if not str_keys:
-            break
-        # 매 반복마다 현재 가장 긴 문자열을 찾는다
-        longest = max(str_keys, key=lambda k: len(out[k]))
-        cur = out[longest]
-        if len(cur) <= 1:
-            str_keys.remove(longest)
-            continue
-        new_len = max(1, len(cur) // 2)
-        out[longest] = cur[:new_len] + suffix
-
-    # 그래도 초과하면 가장 긴 문자열을 추가로 더 자른다 (강제 수렴)
+    # Replacing a two-character value with its first character and an ellipsis
+    # would leave its length unchanged. Only choose strictly reducible strings.
     while _json_len(out) > max_chars:
-        longest_key = None
-        longest_val = -1
-        for k, v in out.items():
-            if isinstance(v, str) and len(v) > longest_val:
-                longest_key = k
-                longest_val = len(v)
-        if longest_key is None or longest_val <= len(suffix):
-            break
-        cur = out[longest_key]
-        out[longest_key] = cur[: max(1, len(cur) - max(8, longest_val // 4))] + suffix
-
+        candidates = [key for key, value in out.items() if isinstance(value, str) and len(value) > 1 + len(suffix)]
+        if not candidates:
+            raise ValueError("페르소나 필수 항목이 길이 상한을 초과합니다. max_persona_chars를 늘려 주세요.")
+        key = max(candidates, key=lambda k: len(out[k]))
+        value = out[key]
+        n = min(len(value) - len(suffix) - 1, max(1, len(value) // 2))
+        out[key] = value[:n] + suffix
     return out

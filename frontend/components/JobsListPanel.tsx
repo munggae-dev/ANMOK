@@ -5,7 +5,8 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ConfirmDeleteJobDialog } from "@/components/ConfirmDeleteJobDialog";
 import { JobsSearchField } from "@/components/JobsSearchField";
 import { apiDelete, apiGet, type JobRow, type JobsListPage } from "@/lib/api";
-import { formatWhen, isJobDeletable, statusPill } from "@/lib/job-display";
+import { formatWhen, isJobDeletable, isPartial, statusPill } from "@/lib/job-display";
+import { resultLabel } from "@/lib/experiment";
 import { useLazySearch } from "@/lib/use-lazy-search";
 
 type JobsListPanelProps = {
@@ -156,7 +157,7 @@ export function JobsListPanel({
               </thead>
               <tbody>
                 {jobs.map((j) => {
-                  const pill = statusPill(j.status);
+                  const pill = isPartial(j) ? { cls: "status-pill status-pill--pending", label: "부분 완료" } : statusPill(j.status);
                   return (
                     <tr key={j.id}>
                       <td>
@@ -174,7 +175,7 @@ export function JobsListPanel({
                       <td className="mono-cell">
                         {j.status === "completed" && j.report_summary?.final_winner ? (
                           <span style={{ fontWeight: 700, color: "var(--primary)" }}>
-                            Variant {j.report_summary.final_winner}
+                            {resultLabel(isPartial(j) ? "inconclusive" : j.report_summary.final_winner)}
                           </span>
                         ) : (
                           <span style={{ color: "var(--outline)" }}>—</span>

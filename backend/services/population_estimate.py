@@ -1,6 +1,7 @@
 """persona_db 기반 모수(표본 수) 추정."""
 from __future__ import annotations
 
+import sqlite3
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -8,6 +9,7 @@ from typing import Any
 import chromadb
 
 from backend.deps import REPO_ROOT
+from nemotron_ab.persona_retrieval import filtered_age_counts
 from nemotron_ab.persona_where import chroma_where_and, district_prefix_keyword
 
 
@@ -16,9 +18,18 @@ def estimate_population_size(persona_filter: Mapping[str, Any]) -> dict[str, Any
 
     전체 스캔이 길어지는 환경을 피하기 위해 스캔 건수/시간 상한을 둔다.
     """
-    db_path = str((REPO_ROOT / "persona_db").resolve())
+    path = (REPO_ROOT / "persona_db").resolve()
+    try:
+        counts = filtered_age_counts(path / "chroma.sqlite3", dict(persona_filter))
+    except (sqlite3.Error, OSError, ValueError):
+        # Old Chroma layouts and timed-out counts use the bounded public-API scan.
+        pass
+    else:
+        matched = sum(counts.values())
+        return {"count": matched, "capped": False, "scanned": matched}
+
     collection_name = "marketing_personas"
-    client = chromadb.PersistentClient(path=db_path)
+    client = chromadb.PersistentClient(path=str(path))
     collection = client.get_collection(name=collection_name)
 
     where = chroma_where_and(dict(persona_filter))

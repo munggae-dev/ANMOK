@@ -46,5 +46,6 @@ def build_job_llm_usage(
         "llm_call_count": eval_calls + syn_calls,
         "eval_call_count": eval_calls,
         "synthesis_call_count": syn_calls,
-        "task_count": eval_calls,
+        "task_count": int(eval_totals.get("task_count", eval_calls)),
+        **{k: int(v) for k, v in eval_totals.items() if k.startswith("http_")},
     }

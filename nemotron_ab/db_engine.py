@@ -356,10 +356,7 @@ class DBConnection:
             cur.execute(stmt)
 
     def commit(self) -> None:
-        try:
-            self._raw.commit()
-        except Exception:  # noqa: BLE001
-            pass
+        self._raw.commit()
 
     def rollback(self) -> None:
         try:

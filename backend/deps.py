@@ -20,9 +20,7 @@ def db_path() -> Path:
 
 @contextmanager
 def get_conn() -> Generator:
-    path = db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = db.get_conn(path)
+    conn = db.get_conn()
     db.init_db(conn)
     try:
         yield conn

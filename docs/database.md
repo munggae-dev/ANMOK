@@ -41,6 +41,10 @@ python -m nemotron_ab.worker_main \
 | 테이블 | 용도 |
 |---|---|
 | `jobs` | 작업 등록·상태(`pending`/`preparing`/`running`/`completed`/`failed`)·payload(JSON) |
+| `task_scores` | 태스크당 확정 평가 한 건. 완료 상태와 같은 트랜잭션으로 저장 |
+| `decision_calls` | 태스크별 A/B 요청 상태와 확인된 사용량 |
+| `work_leases` | 준비 단계, 워커 작업의 담당자와 유효 시각 |
+| `job_credentials` | Decisions 요청 키의 임시 암호문. 작업 종료 시 정리 |
 | `job_results` | 완료 시 리포트 경로·partial JSONL 경로·요약(JSON, 토큰 합계 포함) |
 | `notifications` | UI 알림 |
 | `job_tasks` | LLM 세분화 큐 — 페르소나별 `llm_score` 태스크. `prompt/completion/total_tokens` 컬럼으로 사용량 누적 |
@@ -158,3 +162,9 @@ pytest -m needs_postgres -v
 | `nemotron_ab/worker_main.py` | `--db-path` / `--database-url` / env 우선순위 |
 | `tests/unit/test_db_engine.py` | wrapper 단위 테스트 (CRUD/RETURNING/executescript/qmark) |
 | `tests/integration/test_db_postgres.py` | 실연결 smoke (`needs_postgres` 마커) |
+
+## 중단 복구와 내보내기
+
+워커가 평가를 선점하면 120초의 유효 시간을 부여하고 실행 중에는 30초 간격으로 갱신합니다. 워커 루프는 시작 시와 이후 약 15초 간격으로 만료된 작업을 확인합니다. 이전 스키마에서 넘어온 미완료 작업에도 한 차례 유예 시간을 부여합니다. 만료된 평가를 실패로 마감하고 확정된 태스크만 집계합니다. 유료 요청은 자동으로 재전송하지 않습니다. 결과 미확인 건은 제공자 사용량을 확인하고 필요한 경우에만 새 작업을 등록하세요.
+
+새 작업은 DB에 커밋된 점수만 보고서와 JSONL 파일로 내보냅니다. 과거 완료 작업의 저장 파일을 그대로 읽을 수 있습니다. 종합 분석을 다시 생성하다 실패해도 직전 성공본을 보존하며 성공한 분석의 토큰 합계와 이력을 따로 기록합니다. 같은 API 프로세스에서 같은 보고서에 대한 동시 종합 분석은 거절합니다.

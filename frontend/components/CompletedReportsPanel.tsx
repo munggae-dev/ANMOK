@@ -5,7 +5,8 @@ import { useCallback, useEffect, useState } from "react";
 import { ConfirmDeleteJobDialog } from "@/components/ConfirmDeleteJobDialog";
 import { JobsSearchField } from "@/components/JobsSearchField";
 import { apiDelete, apiGet, type JobRow, type JobsListPage } from "@/lib/api";
-import { formatReportDuration, isJobDeletable } from "@/lib/job-display";
+import { formatWhen, isJobDeletable, isPartial, reportDuration } from "@/lib/job-display";
+import { resultLabel } from "@/lib/experiment";
 import { useLazySearch } from "@/lib/use-lazy-search";
 
 const PAGE_SIZE = 10;
@@ -143,22 +144,22 @@ export function CompletedReportsPanel() {
                       <Link href={`/jobs/${j.id}`} className="job-title-link">
                         {j.title || `작업 #${j.id}`}
                       </Link>
-                      <p className="job-sub">ID #{j.id}</p>
+                      <p className="job-sub">ID #{j.id}{isPartial(j) ? " · 부분 완료" : ""}</p>
                     </td>
                     <td className="mono-cell">
                       {j.report_summary?.final_winner ? (
                         <span style={{ fontWeight: 700, color: "var(--primary)" }}>
-                          Variant {j.report_summary.final_winner}
+                          {resultLabel(isPartial(j) ? "inconclusive" : j.report_summary.final_winner)}
                         </span>
                       ) : (
                         <span style={{ color: "var(--outline)" }}>—</span>
                       )}
                     </td>
                     <td className="mono-cell" style={{ whiteSpace: "nowrap" }}>
-                      {formatReportDuration(j.report_summary?.runtime?.elapsed_sec)}
+                      {reportDuration(j)}
                     </td>
                     <td className="mono-cell" style={{ color: "var(--on-surface-variant)", whiteSpace: "nowrap" }}>
-                      {j.finished_at ?? "—"}
+                      {j.finished_at ? formatWhen(j.finished_at) : "—"}
                     </td>
                     <td className="text-right">
                       <span className="jobs-row-actions">

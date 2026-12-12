@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KoreaRegions, MetaPersonaFilters, PersonaPopulationEstimate } from "@/lib/api";
 import {
@@ -9,6 +10,9 @@ import {
   apiUploadJobAsset,
   type JobRow,
 } from "@/lib/api";
+import { ExperimentGoal } from "@/components/ExperimentGoal";
+import { DEFAULT_WEIGHTS, METRICS, goalOf, weightTotal, weightsFromPayload, type Goal, type SamplingMode } from "@/lib/experiment";
+import { isDemoMode } from "@/lib/demo-mode";
 import { jobVariantImageUrl } from "@/lib/job-images";
 
 const DRAFT_STORAGE_KEY = "nemotron-new-job-draft-v9";
@@ -170,6 +174,10 @@ const defaultForm = {
   variant_b: defaultVariant(),
   context: "",
   profile: "small",
+  primary_metric: "weighted" as Goal,
+  metric_weights: DEFAULT_WEIGHTS,
+  sampling_mode: "balanced" as SamplingMode,
+  cohort_job_id: null as number | null,
   evaluator: "laya",
   llm_base_url: "http://localhost:11434/v1",
   llm_model: "gemma4:e2b-it-q4_K_M",
@@ -200,6 +208,25 @@ const defaultForm = {
 
 type FormState = typeof defaultForm;
 
+function cohortSettings(job: JobRow) {
+  if (job.status !== "completed" || !job.payload_json || !job.report_summary?.funnel?.flow?.selected_personas) return null;
+  try {
+    const data = JSON.parse(job.payload_json);
+    if (data.use_llm_task_queue === false || !data.persona_filter || job.progress?.tasks.total === 0) return null;
+    return {
+      cohort_job_id: job.id,
+      sampling_mode: data.sampling_mode === "proportional" ? "proportional" as const : "balanced" as const,
+      max_personas: Number(job.report_summary.funnel.flow.selected_personas),
+      retrieval_k_per_bucket: Number(data.retrieval_k_per_bucket ?? defaultForm.retrieval_k_per_bucket),
+      seed: Number(data.seed ?? defaultForm.seed),
+      persona_filter: { ...defaultForm.persona_filter, ...data.persona_filter } as FormState["persona_filter"],
+      use_llm_task_queue: true,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function tryParseDraft(raw: string | null): Partial<FormState> | null {
   if (!raw) return null;
   try {
@@ -212,9 +239,12 @@ function tryParseDraft(raw: string | null): Partial<FormState> | null {
 }
 
 export default function NewJobPage() {
+  const router = useRouter();
   const [regions, setRegions] = useState<KoreaRegions | null>(null);
   const [personaMeta, setPersonaMeta] = useState<MetaPersonaFilters | null>(null);
   const [form, setForm] = useState<FormState>(defaultForm);
+  const [decisionsKey, setDecisionsKey] = useState("");
+  const decisions = form.evaluator === "openai_decisions";
   const [draftLoaded, setDraftLoaded] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
@@ -256,22 +286,36 @@ export default function NewJobPage() {
   const [populationCapped, setPopulationCapped] = useState(false);
   const [prefillDone, setPrefillDone] = useState(false);
   const [fromJobId, setFromJobId] = useState<number | null>(null);
-  const estimateFilter = useMemo(
-    () => ({
-      sex: form.persona_filter.sex,
-      age_min: form.persona_filter.age_min,
-      age_max: form.persona_filter.age_max,
-      province: "",
-      district: "",
-      marital_status: "",
-      education_level: "",
-      family_type: "",
-      housing_type: "",
-      military_status: "",
-      occupation_contains: "",
-    }),
-    [form.persona_filter.sex, form.persona_filter.age_min, form.persona_filter.age_max],
-  );
+  const [sources, setSources] = useState<JobRow[]>([]);
+  const [sourceError, setSourceError] = useState(false);
+  const fixed = form.cohort_job_id != null;
+  const weighted = form.primary_metric === "weighted";
+  const customWeights = weighted && METRICS.some(key => form.metric_weights[key] !== DEFAULT_WEIGHTS[key]);
+  const needsQueue = fixed || form.sampling_mode === "proportional" || !weighted || customWeights;
+  const estimateFilter = useMemo(() => ({
+    ...form.persona_filter,
+    province: form.persona_filter.province === "전체" ? "" : form.persona_filter.province,
+    district: form.persona_filter.district === "전체" ? "" : form.persona_filter.district,
+  }), [form.persona_filter]);
+
+  useEffect(() => {
+    if (isDemoMode()) return;
+    let cancelled = false;
+    apiGet<JobRow[]>("/jobs?status=completed&limit=100")
+      .then(jobs => { if (!cancelled) setSources(jobs.filter(job => cohortSettings(job))); })
+      .catch(() => { if (!cancelled) setSourceError(true); });
+    return () => { cancelled = true; };
+  }, []);
+
+  function selectCohort(id: number) {
+    if (!id) {
+      setForm(prev => ({ ...prev, cohort_job_id: null, max_personas: Math.max(8, prev.max_personas) }));
+      return;
+    }
+    const job = sources.find(item => item.id === id);
+    const settings = job && cohortSettings(job);
+    if (settings) setForm(prev => ({ ...prev, ...settings }));
+  }
 
   useEffect(() => {
     apiGet<KoreaRegions>("/meta/regions")
@@ -286,23 +330,27 @@ export default function NewJobPage() {
   }, []);
 
   useEffect(() => {
+    if (fixed) return;
+    let cancelled = false;
+    setPopulationLoading(true);
+    setPopulationErr(null);
     const timer = setTimeout(async () => {
-      setPopulationLoading(true);
-      setPopulationErr(null);
       try {
         const res = await apiPost<PersonaPopulationEstimate>("/meta/persona-population-estimate", estimateFilter);
+        if (cancelled) return;
         setPopulationEstimate(res.count);
         setPopulationCapped(Boolean(res.capped));
       } catch (e: unknown) {
+        if (cancelled) return;
         setPopulationEstimate(null);
         setPopulationCapped(false);
         setPopulationErr(e instanceof Error ? e.message : String(e));
       } finally {
-        setPopulationLoading(false);
+        if (!cancelled) setPopulationLoading(false);
       }
     }, 300);
-    return () => clearTimeout(timer);
-  }, [estimateFilter]);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [estimateFilter, fixed]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -385,6 +433,9 @@ export default function NewJobPage() {
           },
           context: inheritedContext,
           profile: String(payload.profile ?? defaultForm.profile),
+          primary_metric: goalOf(payload.primary_metric),
+          metric_weights: weightsFromPayload(payload.metric_weights),
+          sampling_mode: payload.sampling_mode === "proportional" ? "proportional" : "balanced",
           evaluator: String(payload.evaluator ?? defaultForm.evaluator),
           llm_base_url: String(
             payload.llm_base_url ??
@@ -426,6 +477,7 @@ export default function NewJobPage() {
             military_status: String(personaFilter.military_status ?? ""),
             occupation_contains: String(personaFilter.occupation_contains ?? ""),
           },
+          ...(!isDemoMode() ? cohortSettings(j) : null),
         });
         setOk(`작업 #${id} 설정을 불러왔습니다. 수정 후 다시 실행하세요.`);
 
@@ -491,6 +543,10 @@ export default function NewJobPage() {
     const text_b = composeVariantText(form.variant_b);
     const img_a = imagePayloadFromVariant(form.variant_a);
     const img_b = imagePayloadFromVariant(form.variant_b);
+    if (decisions && (isDemoMode() || !decisionsKey.trim() || img_a || img_b)) {
+      setErr("OpenAI Decisions는 운영 서버에서 API 키와 텍스트 A/B 안을 입력해 사용하세요.");
+      return;
+    }
     if (form.evaluator === "laya" && (img_a || img_b)) {
       setErr("LAYA는 텍스트 평가용입니다. 이미지 평가에는 OpenAI-호환 평가기를 선택하세요.");
       return;
@@ -499,13 +555,21 @@ export default function NewJobPage() {
       setErr("각 변형마다 텍스트 또는 이미지(URL/파일 업로드) 중 하나 이상 필요합니다.");
       return;
     }
+    if (!img_a && !img_b && text_a === text_b) {
+      setErr("두 안의 문구가 같습니다. 비교할 문구를 다르게 입력하세요.");
+      return;
+    }
+    if (weighted && weightTotal(form.metric_weights) <= 0) {
+      setErr("가중치를 확인하세요. 한 가지 이상은 0보다 커야 합니다.");
+      return;
+    }
     if (form.persona_filter.age_min > form.persona_filter.age_max) {
       setErr("나이 범위가 올바르지 않습니다.");
       return;
     }
     const ageMin = form.persona_filter.age_min;
     const ageMax = form.persona_filter.age_max;
-    if (isRetrievalBelowMaxPersonas(form.max_personas, form.retrieval_k_per_bucket, ageMin, ageMax)) {
+    if (!fixed && isRetrievalBelowMaxPersonas(form.max_personas, form.retrieval_k_per_bucket, ageMin, ageMax)) {
       const fetchN = effectiveRetrievalCandidateCount(
         form.max_personas,
         form.retrieval_k_per_bucket,
@@ -515,7 +579,7 @@ export default function NewJobPage() {
       const proceed = window.confirm(
         `연령 버킷별 검색 풀(버킷당 ${form.retrieval_k_per_bucket}명 × 활성 버킷)이 ` +
           `최대 페르소나(${form.max_personas})보다 작을 수 있습니다.\n\n` +
-          `라운드로빈으로 채울 수 있는 후보는 약 ${fetchN}명 수준입니다. ` +
+          `채울 수 있는 후보는 약 ${fetchN}명 수준입니다. ` +
           `DB·필터 조건에 따라 목표 인원을 못 채울 수 있습니다.\n\n` +
           `보통은 (버킷당 검색 수 × 활성 연령 버킷) ≥ 최대 페르소나를 권장합니다. 그래도 접수할까요?`,
       );
@@ -528,15 +592,22 @@ export default function NewJobPage() {
         ...jobPayload,
         text_a,
         text_b,
-        persona_filter: {
-          ...form.persona_filter,
-          province: form.persona_filter.province === "전체" ? "" : form.persona_filter.province,
-          district: form.persona_filter.district === "전체" ? "" : form.persona_filter.district,
-        },
+        persona_filter: estimateFilter,
+        metric_weights: customWeights ? form.metric_weights : undefined,
+        cohort_job_id: form.cohort_job_id ?? undefined,
+        max_personas: Math.max(8, form.max_personas),
+        use_llm_task_queue: needsQueue || form.use_llm_task_queue,
       };
       if (img_a) body.image_a = img_a;
       if (img_b) body.image_b = img_b;
-      const res = await apiPost<{ id: number }>("/jobs", body);
+      const res = await apiPost<{ id: number }>(
+        "/jobs", body, decisions ? { "X-OpenAI-API-Key": decisionsKey.trim() } : undefined
+      );
+      setDecisionsKey("");
+      if (!isDemoMode()) {
+        router.push(`/jobs/${res.id}`);
+        return;
+      }
       setOk(
         `작업 #${res.id}이(가) 접수되었습니다. 페르소나 매칭(벡터 검색)은 서버에서 진행되며, 잠시 후 작업 큐에서 매칭 중 → 대기 상태로 바뀝니다.`,
       );
@@ -735,6 +806,12 @@ export default function NewJobPage() {
         </div>
       </div>
 
+      {!isDemoMode() && (
+        <ExperimentGoal goal={form.primary_metric} weights={form.metric_weights}
+          onGoal={primary_metric => setForm(prev => ({ ...prev, primary_metric, use_llm_task_queue: true }))}
+          onWeights={metric_weights => setForm(prev => ({ ...prev, metric_weights, use_llm_task_queue: true }))} />
+      )}
+
       <div className="targeting-card">
         <div className="targeting-card-head">
           <span className="material-symbols-outlined" aria-hidden>
@@ -752,8 +829,54 @@ export default function NewJobPage() {
             {personaMeta?.vectordb_hint ? <p className="nemotron-targeting-sub muted">{personaMeta.vectordb_hint}</p> : null}
           </div>
         </div>
+        {!isDemoMode() && (
+          <>
+            <div className="sample-settings">
+              <div>
+                <label htmlFor="cohort-job-id">참여 표본</label>
+                <select id="cohort-job-id" value={form.cohort_job_id ?? ""}
+                  onChange={event => selectCohort(Number(event.target.value))}>
+                  <option value="">새로 추출</option>
+                  {fixed && !sources.some(j => j.id === form.cohort_job_id) && (
+                    <option value={form.cohort_job_id!}>작업 #{form.cohort_job_id} · {form.max_personas}명</option>
+                  )}
+                  {sources.map(j => (
+                    <option value={j.id} key={j.id}>
+                      #{j.id} · {j.report_summary?.funnel?.flow?.selected_personas}명 · {j.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="sampling-mode">연령대 배분</label>
+                <select id="sampling-mode" disabled={fixed} value={form.sampling_mode}
+                  onChange={e => setForm({ ...form, sampling_mode: e.target.value as SamplingMode, use_llm_task_queue: true })}>
+                  <option value="balanced">연령대별 균등</option>
+                  <option value="proportional">분포에 비례</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="sampling-seed">표본 추출 시드</label>
+                <input type="number" step={1} id="sampling-seed" disabled={fixed} value={form.seed}
+                  onChange={event => setForm({ ...form, seed: Number(event.target.value) })} />
+              </div>
+            </div>
+            {sourceError && <p className="msg warn">이전 표본 목록을 불러오지 못했습니다.</p>}
+            <p className="sample-note">
+              {fixed
+                ? `작업 #${form.cohort_job_id}에서 선정한 ${form.max_personas}명을 그대로 사용합니다. 필터를 바꾸려면 ‘새로 추출’을 선택하세요.`
+                : "같은 사람에게 문구나 모델을 바꿔 테스트하려면 기존 작업을 고르세요. 시드만 같아도 검색 조건에 따라 표본이 달라질 수 있습니다."}
+            </p>
+            {!fixed && <p className="sample-note">
+              {form.sampling_mode === "proportional"
+                ? "필터에 맞는 합성 데이터의 연령대 비율을 따릅니다. 분포를 확인할 수 없으면 연령 구간의 폭을 사용합니다."
+                : "연령대마다 비슷한 수를 추출합니다. 예를 들어 20~50세를 선택하면 50대에는 만 50세만 포함됩니다."}
+            </p>}
+          </>
+        )}
+        <fieldset className="sample-filters" disabled={fixed} aria-label="표본 필터">
         <div className="msg" style={{ marginBottom: 14 }}>
-          {populationLoading ? (
+          {fixed ? <strong>고정 표본 {form.max_personas}명</strong> : populationLoading ? (
             <span className="muted">예상 모수 계산 중…</span>
           ) : populationErr ? (
             <span className="muted">예상 모수를 불러오지 못했습니다.</span>
@@ -954,6 +1077,7 @@ export default function NewJobPage() {
             </select>
           </div>
         </div>
+        </fieldset>
       </div>
 
       <div className="card" style={{ marginBottom: 24 }}>
@@ -992,34 +1116,61 @@ export default function NewJobPage() {
             </select>
           </div>
           <div>
-            <label>평가기</label>
-            <select value={form.evaluator} onChange={(e) => setForm({ ...form, evaluator: e.target.value, use_llm_task_queue: e.target.value === "laya" ? true : form.use_llm_task_queue })}>
+            <label htmlFor="evaluator">평가기</label>
+            <select id="evaluator" value={form.evaluator} onChange={(e) => {
+              const evaluator = e.target.value;
+              setDecisionsKey("");
+              setForm({
+                ...form,
+                evaluator,
+                eval_concurrency: evaluator === "openai_decisions" ? 48 : decisions ? defaultForm.eval_concurrency : form.eval_concurrency,
+                use_llm_task_queue: ["laya", "openai_decisions"].includes(evaluator) || form.use_llm_task_queue,
+              });
+            }}>
               <option value="laya">LAYA multilingual (로컬)</option>
+              {!isDemoMode() && <option value="openai_decisions">OpenAI Decisions</option>}
               <option value="openai">openai (OpenAI-호환)</option>
               <option value="mock">mock</option>
             </select>
           </div>
           <div>
-            <label>최대 페르소나</label>
+            <label htmlFor="max-personas">{fixed ? "고정 표본 수" : "최대 페르소나"}</label>
             <input
+              id="max-personas"
               type="number"
               min={8}
               max={200}
+              disabled={fixed}
               value={form.max_personas}
               onChange={(e) => setForm({ ...form, max_personas: Number(e.target.value) })}
             />
           </div>
           <div>
-            <label>평가 동시성</label>
+            <label htmlFor="eval-concurrency">{decisions ? "동시 API 요청 수" : "평가 동시성"}</label>
             <input
               type="number"
               min={1}
-              max={8}
+              id="eval-concurrency"
+              max={decisions ? 48 : 8}
               value={form.eval_concurrency}
               onChange={(e) => setForm({ ...form, eval_concurrency: Number(e.target.value) })}
             />
           </div>
         </div>
+        {decisions && !isDemoMode() && (
+          <div style={{ marginTop: 16 }}>
+            <label htmlFor="decisions-api-key">OpenAI API 키</label>
+            <input id="decisions-api-key" type="password" value={decisionsKey} required
+              autoComplete="off" spellCheck={false} aria-describedby="decisions-help"
+              onChange={(e) => setDecisionsKey(e.target.value)} />
+            <small id="decisions-help" className="hint">
+              A/B 문구, 맥락과 합성 페르소나를 OpenAI로 보냅니다. gpt-6-luna가 페르소나당 2회 호출되며 입력한 키로 과금됩니다.
+              키는 작업 중에만 암호화해 보관합니다. 첫 평가 요청으로 인증을 확인한 뒤 동시 요청 수를 늘립니다.
+              총 요청은 최대 {form.max_personas * 2}회이며 동시에 최대{" "}
+              {Math.min(form.eval_concurrency, form.max_personas * 2)}회까지 보냅니다. 인증이나 한도 오류가 발생하면 추가 전송을 중단합니다.
+            </small>
+          </div>
+        )}
         <div className="field-label-with-help" style={{ marginTop: 14 }}>
           <label htmlFor="retrieval-k-per-bucket">버킷당 검색 수</label>
           <span className="field-help-wrap">
@@ -1034,13 +1185,13 @@ export default function NewJobPage() {
             </button>
             <div className="field-help-tooltip field-help-tooltip--field" role="tooltip">
               <p>
-                <strong>버킷</strong>은 연령대 구간(20·30·40·50대)입니다. 작업 큐는 맥락·안 A·B로{" "}
+                <strong>버킷</strong>은 연령대 구간(20·30·40·50대)입니다. 작업 큐는{" "}
                 <strong>활성 연령 버킷마다 의미 검색 1회</strong>씩 하고, 버킷당 최대{" "}
-                <strong>버킷당 검색 수</strong>명을 가져온 뒤 <strong>라운드로빈</strong>으로 최대
+                <strong>버킷당 검색 수</strong>명을 가져온 뒤 배분 방식에 맞춰 최대
                 페르소나 수만큼 고릅니다.
               </p>
               <p>
-                필터 없이 전 연령이면 4버킷 × rk 후보에서 균등하게 뽑아 20대 치우침을 줄입니다.{" "}
+                전 연령을 포함하면 네 구간에서 후보를 검색합니다.{" "}
                 <strong>(버킷당 검색 수 × 활성 버킷)이 최대 페르소나보다 작으면</strong> 후보 풀이 부족할 수
                 있습니다.
               </p>
@@ -1055,13 +1206,14 @@ export default function NewJobPage() {
           type="number"
           min={20}
           max={500}
+          disabled={fixed}
           value={form.retrieval_k_per_bucket}
           onChange={(e) => setForm({ ...form, retrieval_k_per_bucket: Number(e.target.value) })}
         />
-        {retrievalBelowMax ? (
+        {!fixed && retrievalBelowMax ? (
           <div className="msg warn" role="status">
             <strong>주의:</strong> 버킷별 검색 풀(버킷당 {form.retrieval_k_per_bucket} × 활성 연령 버킷)이
-            최대 페르소나({form.max_personas})를 채우기에 부족할 수 있습니다. 라운드로빈 후보는 약{" "}
+            최대 페르소나({form.max_personas})를 채우기에 부족할 수 있습니다. 후보는 약{" "}
             <strong>{retrievalFetchEstimate}명</strong> 수준입니다. (버킷당 검색 수 × 활성 버킷) ≥ 최대
             페르소나를 권장합니다.
           </div>
@@ -1070,8 +1222,8 @@ export default function NewJobPage() {
           <input
             type="checkbox"
             id="use_llm_task_queue"
-            checked={form.use_llm_task_queue}
-            disabled={form.evaluator === "laya"}
+            checked={needsQueue || form.use_llm_task_queue}
+            disabled={needsQueue || form.evaluator === "laya" || decisions}
             onChange={(e) => setForm({ ...form, use_llm_task_queue: e.target.checked })}
           />
           <label htmlFor="use_llm_task_queue" style={{ marginBottom: 0, textTransform: "none", letterSpacing: "normal" }}>
@@ -1090,7 +1242,7 @@ export default function NewJobPage() {
           </p>
         </div>
       ) : null}
-      {form.evaluator !== "mock" && form.evaluator !== "laya" ? (
+      {form.evaluator !== "mock" && form.evaluator !== "laya" && !decisions ? (
         <details className="card collapsible-advanced-card">
           <summary className="collapsible-advanced-summary">
             <span className="tag-advanced">고급</span>
@@ -1199,7 +1351,7 @@ export default function NewJobPage() {
           <button type="button" className="btn secondary" onClick={saveDraft} disabled={!draftLoaded}>
             임시 저장
           </button>
-          <button type="submit" className="btn" disabled={loading || !regions}>
+          <button type="submit" className="btn" disabled={loading || !regions || !!uploadBusy || (!!fromJobId && !prefillDone)}>
             {loading ? "등록 중…" : "검증 실행"}
           </button>
         </div>

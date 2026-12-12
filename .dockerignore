@@ -16,3 +16,5 @@ deploy/
 bench/
 target_personas_20_59.jsonl
 data/
+
+**/.nemotron-secrets/

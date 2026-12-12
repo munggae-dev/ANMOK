@@ -10,19 +10,17 @@ def parse_sqlite_dt_utc(value: str | None) -> datetime | None:
     """SQLite `datetime('now')` 등 저장 시점을 UTC로 해석합니다."""
     if not value:
         return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
-        try:
-            dt = datetime.strptime(str(value).strip(), fmt)
-            return dt.replace(tzinfo=UTC)
-        except ValueError:
-            continue
-    return None
+    try:
+        dt = datetime.fromisoformat(str(value).strip())
+    except ValueError:
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
-def utc_now_elapsed_since(ts_start: datetime | None) -> float | None:
+def utc_now_elapsed_since(ts_start: datetime | None, end: datetime | None = None) -> float | None:
     if ts_start is None:
         return None
-    delta = datetime.now(UTC) - ts_start
+    delta = (end or datetime.now(UTC)) - ts_start
     return max(0.0, delta.total_seconds())
 
 
@@ -31,11 +29,13 @@ def compute_job_progress(
     started_at: str | None,
     created_at: str | None,
     counts: dict[str, int],
+    finished_at: str | None = None,
 ) -> dict[str, Any] | None:
     """페르소나 LLM 태스크 진행률·남은 시간 추정(평균 페이스 기반)."""
     total = int(counts.get("total", 0))
+    end = parse_sqlite_dt_utc(finished_at) if job_status in ("completed", "failed") else None
     created_utc = parse_sqlite_dt_utc(created_at)
-    elapsed_since_created_sec: float | None = utc_now_elapsed_since(created_utc)
+    elapsed_since_created_sec: float | None = utc_now_elapsed_since(created_utc, end)
     pending = int(counts.get("pending", 0))
     running = int(counts.get("running", 0))
     completed = int(counts.get("completed", 0))
@@ -64,7 +64,7 @@ def compute_job_progress(
     pct = round(100.0 * completed / total, 1) if total else 0.0
     if job_status == "completed":
         phase = "done"
-        label = "완료"
+        label = "부분 완료" if failed else "완료"
     elif job_status == "failed":
         phase = "failed"
         label = "실패/중단"
@@ -88,7 +88,7 @@ def compute_job_progress(
     detail = " · ".join(parts)
 
     started_utc = parse_sqlite_dt_utc(started_at)
-    elapsed_sec: float | None = utc_now_elapsed_since(started_utc)
+    elapsed_sec: float | None = utc_now_elapsed_since(started_utc, end)
     now_utc = datetime.now(UTC)
 
     avg_sec_per_task: float | None = None
