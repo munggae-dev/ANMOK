@@ -1,88 +1,61 @@
-# tests/
+# ANMOK 테스트
 
-ANMOK의 단위/통합 테스트 모음입니다. Phase 1·2·3 검증 시나리오(일반화 A/B
-스키마, LLM provider 추상화, 토큰 추적, 프롬프트 프로파일/캡, DB SA Core 호환
-wrapper / Postgres 지원)를 재현 가능한 형태로 정리했습니다.
+아래 명령은 저장소 루트와 활성화한 Python 3.11 가상환경을 기준으로 합니다. 운영 인스턴스가 사용하지 않는 별도 작업 복사본에서 실행하세요.
 
-## 구성
-
-```
-tests/
-├── conftest.py                       # 공통 픽스처 (격리 SQLite, Fake ChatOpenAI 팩토리)
-├── unit/                             # 외부 의존 없는 단위 테스트
-│   ├── test_db_token_columns.py      # job_tasks 토큰 컬럼·레거시 DB 마이그레이션·job_token_totals
-│   ├── test_api_payload.py           # JobCreate → _payload_from_create (text_a/b, context, llm_*)
-│   ├── test_prompt_and_mock.py       # build_prompt 일반화, evaluate_with_mock 결정성
-│   ├── test_app_routes.py            # FastAPI 핵심 라우트 노출
-│   ├── test_llm_provider.py          # extract_usage 4 케이스 + LLMConfig 마스킹/환경변수
-│   ├── test_langchain_eval_tokens.py # evaluate_persona_langchain 토큰 추출 (ChatOpenAI 가짜 주입)
-│   ├── test_validator_runner_cmd.py  # `ollama_model` KeyError 회귀 + cmd 조립 분기
-│   ├── test_prompt_profile.py        # full/compact 프로파일 + persona view truncation
-│   └── test_db_engine.py             # DATABASE_URL 우선순위 + DBConnection wrapper (CRUD/RETURNING/executescript)
-└── integration/                      # uvicorn + worker + 외부 인프라가 필요한 E2E
-    ├── conftest.py                   # 격리 스택 부팅, persona_db / Ollama 헬스체크
-    ├── test_e2e_mock.py              # mock evaluator E2E (페르소나 8건, 토큰 0)
-    ├── test_e2e_llm.py               # 실제 Ollama 호출, 토큰 적재·집계·항등식
-    └── test_db_postgres.py           # PG 위 wrapper smoke (init_db / CRUD / ON CONFLICT / 토큰)
-```
-
-## 실행
+## 외부 모델 없이 확인하기
 
 ```bash
-pip install -e ".[dev]"
-
-# 단위 테스트만 (기본)
-pytest
-
-# 통합까지 모두
-pytest -m "integration or not integration"
-
-# 통합만
-pytest -m integration
+python -m pip install -e '.[dev]'
+env -u DATABASE_URL -u LLM_API_KEY -u OPENAI_API_KEY \
+  HF_HUB_OFFLINE=1 PERSONA_PREWARM=0 ANONYMIZED_TELEMETRY=False \
+  python -m pytest -q tests/unit
 ```
 
-기본 `addopts` 에 `-m "not integration"` 이 들어있어 `pytest` 만 실행하면
-외부 의존 없는 단위 테스트만 동작합니다.
+[공통 픽스처](conftest.py)는 테스트용 SQLite와 모의 응답을 제공합니다. 기본 pytest 설정은 통합 테스트를 제외합니다. 단위 테스트로 확인하는 범위는 입력 검증, 큐 상태, 점수 처리, 토큰 집계, 보고서 생성 등입니다. 모델의 실제 정확도와 처리 속도는 별도로 검증합니다.
 
-## 통합 테스트 사전 조건
+## 프런트엔드
 
-| 마커 | 요구 사항 | 미충족 시 |
-|---|---|---|
-| `needs_persona_db` | `persona_db/` 가 빌드되어 있어야 함 (`scripts/build_vectordb.py`) | 자동 skip |
-| `needs_ollama` | `LLM_BASE_URL` (기본 `http://localhost:11434/v1`) 응답 가능 | 자동 skip |
-| `needs_postgres` | `DATABASE_URL=postgresql+psycopg://…` 가 설정되고 `psycopg` 설치 | 자동 skip |
-
-환경 변수 오버라이드:
+Node.js 22.6 이상에서 실행합니다. 실제 서비스를 제공 중인 `.next` 경로에서 빌드하지 마세요.
 
 ```bash
-export LLM_BASE_URL=http://localhost:11434/v1
-export LLM_MODEL=gemma4:e2b-it-q4_K_M
-pytest -m integration
+cd frontend
+npm ci
+node --experimental-strip-types --test tests/variant-paste.test.mjs
+npm run lint
+npm run build
 ```
 
-Postgres smoke:
+붙여넣기 검사는 두 줄, 두 문단, 스프레드시트 두 칸, A/B 순서 교환과 모호한 입력 거부를 확인합니다. 정적 내보내기 방법은 [데모 가이드](../docs/demo-deploy.md)를 따르세요.
+
+### 브라우저에서 확인할 흐름
+
+1. [구독 안내 예시](https://munggae-dev.github.io/ANMOK/jobs/901/)에서 종합 점수와 유료 구매 의향으로 전환합니다. 표본 수는 유지되고 우세한 안이 달라져야 합니다.
+2. 같은 표본으로 재검증해 문구를 수정하고, 새 보고서에 입력 내용과 공통 표본 비교가 나오는지 확인합니다.
+3. 새 검증에서 두 문구를 한 번에 붙여넣고 인원을 8명으로 바꿉니다. 완료 후 같은 탭을 새로고침해 보고서와 초안 복원을 확인합니다.
+4. 모바일 폭과 다크 모드에서 표, 실행 버튼, 연령대별 필터를 확인합니다. CSV와 JSON이 각각 현재 기준과 저장된 보고서에 대응하는지 확인합니다.
+
+## 통합 테스트
+
+통합 테스트는 작업 DB 외에 저장소의 `persona_db/`, `outputs/`를 사용할 수 있습니다. 데이터와 산출물은 별도 복사본에 준비하세요. 실행 전 대상 모델과 경로를 확인합니다.
+
+| 테스트 | 요구 사항 |
+| --- | --- |
+| [웹과 워커의 모의 평가](integration/test_e2e_mock.py) | 로컬 페르소나 DB와 검색용 임베딩 모델 |
+| [Ollama 실평가](integration/test_e2e_llm.py) | 위 조건과 실행 중인 Ollama, 설치된 모델 |
+| [PostgreSQL 저장 계층](integration/test_db_postgres.py) | `psycopg`와 폐기 가능한 전용 데이터베이스 |
 
 ```bash
-docker compose --profile postgres up -d postgres
-pip install -e .[postgres]
-export DATABASE_URL='postgresql+psycopg://nemotron:nemotron@127.0.0.1:5432/nemotron'
-pytest -m needs_postgres
+env -u DATABASE_URL python -m pytest -m integration tests/integration/test_e2e_mock.py
+env -u DATABASE_URL LLM_BASE_URL=http://localhost:11434/v1 \
+  python -m pytest -m integration tests/integration/test_e2e_llm.py
 ```
 
-## Frontend (참고)
-
-프론트엔드 빌드 검증은 Next.js 영역이라 pytest 에 포함하지 않습니다.
-별도로 다음을 실행합니다.
+**PostgreSQL 테스트는 실행 전후에 테이블을 `DROP TABLE ... CASCADE`로 삭제합니다.** 운영·개발·공용 DB를 사용하지 마세요. 아래 예시는 별도로 준비한 빈 테스트 DB 주소를 이 명령에만 전달합니다.
 
 ```bash
-cd frontend && npm run build
+python -m pip install -e '.[dev,postgres]'
+DATABASE_URL="${ANMOK_TEST_DATABASE_URL:?폐기 가능한 빈 테스트 DB 주소를 지정하세요}" \
+  python -m pytest -m needs_postgres tests/integration/test_db_postgres.py
 ```
 
-## 작성 팁
-
-- 외부 의존(Chroma, Ollama, 서브프로세스)이 필요한 케이스는
-  `pytest.mark.integration` 으로 분리합니다.
-- 임시 SQLite 는 `isolated_sqlite` / `fresh_conn` 픽스처를 사용해
-  `APP_SQLITE_PATH` 가 자동 격리되도록 합니다.
-- LLM 호출이 등장하는 단위 테스트는 `fake_chat_openai_factory` 픽스처로
-  `langchain_openai.ChatOpenAI` 를 통째로 가짜 응답으로 교체합니다.
+환경 조건이 맞지 않으면 해당 테스트는 건너뛸 수 있습니다. 실행 결과에서 통과와 건너뜀을 구분하세요.
