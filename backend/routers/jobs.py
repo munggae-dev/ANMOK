@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from backend.services.job_validation import (
     validate_nemotron_persona_filter_enums,
     validate_variant_inputs,
 )
+from backend.services.report_statistics import report_statistics
 from nemotron_ab import db
 from nemotron_ab.campaign_assets import resolve_image_file_path, save_upload_to_staging
 from nemotron_ab.job_credentials import seal_key
@@ -362,3 +364,13 @@ def get_report(job_id: int) -> dict[str, Any]:
         if not path.exists():
             raise HTTPException(404, "report file missing")
         return json.loads(path.read_text(encoding="utf-8"))
+
+
+@router.get("/{job_id}/report/statistics")
+def get_report_statistics(job_id: int) -> dict[str, Any]:
+    """기존 표본의 점수를 다섯 기준으로 비교합니다. 저장된 보고서를 변경하지 않습니다."""
+    with closing(db.get_conn()) as conn:
+        result = report_statistics(conn, job_id)
+    if result is None:
+        raise HTTPException(404, "report not available")
+    return result
