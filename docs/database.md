@@ -1,40 +1,17 @@
-# 데이터베이스 (RDB)
-
-ANMOK의 RDB 계층은 **SQLite** 와 **PostgreSQL** 을 *동일 코드 경로* 로
-지원합니다. 핵심은 두 가지입니다.
-
-1. `nemotron_ab/db_engine.py` 의 `DBConnection` — `sqlite3.Connection` 호환
-   인터페이스를 SQLAlchemy Engine 의 raw DBAPI 위에 입혀 PG/SQLite 양립.
-2. `nemotron_ab/db.py` 의 SQL — `CURRENT_TIMESTAMP`, `ON CONFLICT`, dialect 별
-   `BIGSERIAL`/`AUTOINCREMENT` 분기 등 dialect-agnostic 표현.
+# ANMOK 작업 DB
 
 ## 1. 연결 설정
 
-DB 위치는 다음 우선순위로 결정됩니다.
+**`master`의 웹 작업은 SQLite를 사용하세요.** [API 연결](../backend/deps.py)과 [태스크 준비](../nemotron_ab/job_tasks_worker.py)는 SQLite 경로를 명시합니다. 워커만 PostgreSQL에 연결하면 웹에서 등록한 작업을 가져올 수 없습니다. PostgreSQL 드라이버와 SQLAlchemy 래퍼는 별도로 시험할 수 있습니다. API와 워커에서 PostgreSQL을 함께 사용하려면 [작업 브랜치의 DB 안내](https://github.com/munggae-dev/ANMOK/blob/feat/laya-default-evaluator/docs/database.md)를 확인하세요.
 
-1. `DATABASE_URL` 환경변수 — `sqlite:///{abs}` 또는 `postgresql+psycopg://user:pw@host:port/db`
-2. `APP_SQLITE_PATH` — SQLite 파일 절대 경로 (1번이 비어 있을 때만)
-3. 저장소 기본 — `./nemotron_ab/app.sqlite3`
+같은 저장소 루트에서 API와 워커를 시작하고 두 터미널에서 동일한 환경 변수를 설정합니다.
 
 ```bash
-# 기본 SQLite (그냥 실행)
-uvicorn backend.main:app --reload --port 8010
-
-# 명시적 SQLite 경로
+unset DATABASE_URL
 export APP_SQLITE_PATH="$PWD/nemotron_ab/app.sqlite3"
-
-# PostgreSQL
-export DATABASE_URL='postgresql+psycopg://nemotron:nemotron@127.0.0.1:5432/nemotron'
-pip install -e ".[postgres]"   # psycopg[binary] 설치
 ```
 
-워커도 같은 변수를 따릅니다. CLI 인자로 명시적 오버라이드도 가능합니다.
-
-```bash
-python -m nemotron_ab.worker_main \
-  --database-url 'postgresql+psycopg://...' \
-  --poll-interval-sec 2 --task-parallelism 2
-```
+기본 파일은 `nemotron_ab/app.sqlite3`입니다. SQLite 형식의 `DATABASE_URL`을 지정하면 `APP_SQLITE_PATH`보다 우선합니다. DB에는 결과 파일의 경로를 저장하므로 복구 시 `outputs/`도 필요합니다.
 
 ## 2. 스키마
 
@@ -118,16 +95,9 @@ docker compose exec -T postgres pg_isready -U nemotron -d nemotron
 
 기본 자격증명: `nemotron / nemotron`, DB `nemotron`, 호스트 포트 `5432`.
 
-### 6.2 호환 smoke
+### 6.2 PostgreSQL 래퍼 검사
 
-```bash
-pip install -e ".[postgres]"
-export DATABASE_URL='postgresql+psycopg://nemotron:nemotron@127.0.0.1:5432/nemotron'
-pytest -m needs_postgres -v
-```
-
-검증 항목: `init_db` (BIGSERIAL DDL) → 토큰 누적 → `transition_job_status` →
-`complete_job` 의 `ON CONFLICT` 멱등성.
+[테스트 절차](../tests/README.md)에 따라 별도로 만든 빈 데이터베이스를 사용하세요. 테스트가 기존 작업 테이블을 삭제하므로 위 컨테이너에 보관 중인 데이터가 있다면 그 DB를 사용하지 마세요.
 
 ### 6.3 SQLite ↔ PostgreSQL 데이터 이전
 
@@ -145,8 +115,7 @@ pytest -m needs_postgres -v
   먼저 잡아 race 를 방지합니다. PG 에선 `BEGIN` (기본 `READ COMMITTED`) — 향후
   필요 시 `SELECT … FOR UPDATE SKIP LOCKED` 도 검토 가능.
 - 워커 스레드 풀이 다중 커넥션을 사용할 때 `queue_worker._resolve_worker_target`
-  이 SQLite Path 또는 SA URL 을 정확히 전달하므로 새 연결도 동일 백엔드에
-  붙습니다.
+  이 워커의 기존 DB 연결에서 후속 연결 대상을 가져옵니다. API의 DB와 워커의 대상이 같은지 별도로 확인하세요.
 
 ## 8. 관련 코드
 

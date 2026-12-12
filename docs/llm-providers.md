@@ -1,4 +1,6 @@
-# LLM 프로바이더
+# OpenAI 호환 평가 모델 설정
+
+`master`에서 실제 모델을 쓰려면 새 검증의 **평가 모델**에서 **OpenAI 호환**을 선택하고 **고급 설정 → 모델 연결**에서 API 주소와 모델 이름을 확인하세요. LAYA와 Decisions는 [작업 브랜치](https://github.com/munggae-dev/ANMOK/blob/feat/laya-default-evaluator/docs/llm-providers.md)에서 지원합니다.
 
 ANMOK은 **OpenAI 호환 엔드포인트** 라면 어떤 백엔드든 동일 코드 경로로
 사용할 수 있습니다. 핵심 모듈은 `nemotron_ab/llm_provider.py` 입니다.
@@ -22,8 +24,8 @@ OpenAI 표준 `usage` 4가지 경로에서 토큰 수를 안전하게 추출합�
 | 출처 | 키 |
 |---|---|
 | 작업 payload | `llm_base_url` / `llm_model` |
-| 환경변수 | `LLM_BASE_URL` / `LLM_MODEL` (`OPENAI_API_KEY` / `LLM_API_KEY`) |
-| 기본값 | base_url 없음 (호출 시 에러), model 없음 |
+| 환경변수 | `LLM_BASE_URL` / `LLM_MODEL` (인증은 `LLM_API_KEY`) |
+| 기본값 | `http://localhost:11434/v1`, `gemma4:e2b-it-q4_K_M` |
 
 `LLMConfig.repr` 은 API 키를 마스킹합니다(`api_key='sk-…'` 출력 차단).
 
@@ -51,7 +53,7 @@ export LLM_MODEL=gemma3:4b-it-q4_K_M
 ```bash
 export LLM_BASE_URL=https://api.openai.com/v1
 export LLM_MODEL=gpt-4o-mini
-export OPENAI_API_KEY=sk-...   # 또는 LLM_API_KEY
+# 서버의 비밀 설정으로 LLM_API_KEY를 전달합니다.
 ```
 
 ### 2.3 기타 호환 엔드포인트
@@ -62,10 +64,9 @@ proxy 등) 도 base_url 만 맞추면 동일하게 작동합니다.
 ## 3. JSON 강제 응답
 
 `response_format_json=True` 일 때 LangChain `ChatOpenAI` 의 `response_format=
-{"type":"json_object"}` 가 전달됩니다. 엔드포인트가 지원하지 않으면 무시되지만,
-지원 시 비-JSON 잡음이 줄어 점수 파싱 안정성이 올라갑니다.
+{"type":"json_object"}` 가 전달됩니다. 해당 옵션을 지원하지 않는 서버는 요청을 거절할 수 있습니다.
 
-API 페이로드 / UI 의 *LLM 제공자* 카드에서 토글합니다. `prompt_profile=compact`
+API 페이로드 / UI 의 **고급 설정**에서 토글합니다. `prompt_profile=compact`
 는 항상 JSON 모드를 강제합니다(아래 4번).
 
 ## 4. 프롬프트 프로파일
@@ -78,23 +79,14 @@ API 페이로드 / UI 의 *LLM 제공자* 카드에서 토글합니다. `prompt_
 | `compact` | 토큰 절감 | `COMPACT_PERSONA_FIELDS` (핵심) | `COMPACT_REASON_CAP` (40) | 강제 ON |
 
 `compact` 의 페르소나 핵심 필드는 코드(`COMPACT_PERSONA_FIELDS`) 에서 정의되며
-연령·성별·직업·관심사 등 평가에 즉시 영향을 주는 항목 위주입니다.
+연령·성별·직업·지역 등 평가에 즉시 영향을 주는 항목 위주입니다.
 
 또한 두 가지 길이 가드가 함께 적용됩니다.
 
-- `max_persona_chars`: 페르소나 view 가 JSON 직렬화 시 이 길이를 넘으면
-  `truncate_persona_view` 가 *긴 문자열 필드* 만 안전 절단 (dict 키 보존).
-  기본 1500, 환경변수 `LLM_DEFAULT_MAX_PERSONA_CHARS` 로 변경.
-- `max_context_chars`: `text_a + text_b + context` 누적 길이 서버측 가드.
-  Pydantic 의 개별 `max_length` 와 별개로 *합계* 가드. 기본 4000, 환경변수
-  `LLM_DEFAULT_MAX_CONTEXT_CHARS`.
+- `max_persona_chars`는 페르소나 데이터의 직렬화 길이를 제한합니다. 기본값은 1,500입니다.
+- `max_context_chars`는 두 문구와 상황 설명의 합계에 적용합니다. 기본값은 4,000입니다.
 
-```bash
-# 예: 토큰 절감 모드 환경 기본값
-export LLM_DEFAULT_PROMPT_PROFILE=compact
-export LLM_DEFAULT_MAX_PERSONA_CHARS=900
-export LLM_DEFAULT_MAX_CONTEXT_CHARS=2000
-```
+웹 요청의 기본값은 [JobCreate](../backend/schemas/jobs.py)에 정의되어 있습니다. UI 필드에 값이 있으면 서버 환경변수보다 먼저 적용됩니다.
 
 ## 5. 토큰 사용량 흐름
 
@@ -111,7 +103,7 @@ ChatOpenAI.invoke() ──► AIMessage(usage_metadata=…)
                                         ▼
        /jobs/{id} 응답 ◄── db.job_token_totals(job_id)
               │
-              └── 프론트 상세 화면의 "토큰 사용량" 풋터에 표시
+              └── 리포트의 "표본과 실행 정보"에 표시
 ```
 
 엔드포인트에 따라 `usage_metadata` 가 비어있을 수 있습니다 — 그럴 땐 토큰 값
