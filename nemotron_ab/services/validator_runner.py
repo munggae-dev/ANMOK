@@ -1,8 +1,18 @@
 import json
+import logging
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
+
+import chromadb
+from sentence_transformers import SentenceTransformer
+
+from nemotron_ab.config import get_embed_model_name
+from nemotron_ab.persona_filter_schema import retrieval_fanout_multiplier
+from nemotron_ab.persona_where import chroma_where_and, district_prefix_keyword
+from nemotron_ab.torch_device import resolve_torch_device
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 
@@ -112,17 +122,42 @@ def _run_ab_validator_subprocess(cmd: list[str]) -> subprocess.CompletedProcess:
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(_format_timeout_error(cmd, timeout, e)) from e
 
-import chromadb
-from sentence_transformers import SentenceTransformer
-
-from nemotron_ab.config import get_embed_model_name
-from nemotron_ab.torch_device import resolve_torch_device
-from nemotron_ab.persona_filter_schema import retrieval_fanout_multiplier
-from nemotron_ab.persona_where import chroma_where_and, district_prefix_keyword
 
 SCRIPT_PATH = ROOT_DIR / "scripts" / "ab_validator.py"
 OUTPUT_BASE = ROOT_DIR / "outputs" / "jobs"
 _RETRIEVAL_MODEL = None
+_MODEL_LOCK = threading.Lock()
+
+
+def _embed_query(text: str) -> list[float]:
+    global _RETRIEVAL_MODEL
+    with _MODEL_LOCK:
+        if _RETRIEVAL_MODEL is None:
+            device = resolve_torch_device(os.environ.get("RETRIEVAL_DEVICE", "auto"))
+            _RETRIEVAL_MODEL = SentenceTransformer(get_embed_model_name(), device=device)
+        return _RETRIEVAL_MODEL.encode(
+            [text], convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False,
+        )[0].tolist()
+
+
+def warm_local_retrieval() -> None:
+    """Warm only explicitly local models and existing indexes, without creating jobs."""
+    path = ROOT_DIR / "persona_db"
+    if (
+        os.getenv("PERSONA_PREWARM", "auto").lower() in ("0", "false", "off")
+        or os.getenv("PERSONA_RETRIEVE_BACKEND", "").strip().lower() == "langchain_chroma"
+        or not (path / "chroma.sqlite3").is_file()
+        or not Path(get_embed_model_name()).is_dir()
+    ):
+        return
+    try:
+        vector = _embed_query("페르소나 검색")
+        client = chromadb.PersistentClient(path=str(path.resolve()))
+        collection = client.get_collection(name="marketing_personas")
+        collection.query(query_embeddings=[vector], n_results=1, include=[])
+        logging.getLogger("uvicorn.error").info("Local persona retrieval ready")
+    except Exception:
+        logging.getLogger("uvicorn.error").warning("Persona warmup failed. Retrying on first job.", exc_info=True)
 
 
 def _resolve_python_executable() -> str:
@@ -162,17 +197,20 @@ def _retrieve_filtered_personas(payload: dict, max_personas: int) -> list[dict]:
     from nemotron_ab.persona_retrieval import (
         build_retrieval_query_text,
         clamp_retrieval_k_per_bucket,
+        prepare_proportions,
         retrieve_personas_balanced_chroma,
         retrieve_personas_balanced_langchain,
         use_legacy_single_query_retrieval,
     )
 
     rk = clamp_retrieval_k_per_bucket(payload.get("retrieval_k_per_bucket"))
+    prepare_proportions(payload, ROOT_DIR / "persona_db" / "chroma.sqlite3")
+    legacy = use_legacy_single_query_retrieval() and payload.get("sampling_mode") != "proportional"
 
     if os.environ.get("PERSONA_RETRIEVE_BACKEND", "").strip().lower() == "langchain_chroma":
         from nemotron_ab.chroma_langchain import retrieve_personas_langchain
 
-        if use_legacy_single_query_retrieval():
+        if legacy:
             return retrieve_personas_langchain(payload, max_personas=max_personas, k=rk)
         return retrieve_personas_balanced_langchain(
             payload, max_personas=max_personas, per_bucket_k=rk
@@ -182,19 +220,9 @@ def _retrieve_filtered_personas(payload: dict, max_personas: int) -> list[dict]:
     collection_name = "marketing_personas"
     client = chromadb.PersistentClient(path=db_path)
     collection = client.get_collection(name=collection_name)
-    global _RETRIEVAL_MODEL
-    if _RETRIEVAL_MODEL is None:
-        device = resolve_torch_device(os.environ.get("RETRIEVAL_DEVICE", "auto"))
-        _RETRIEVAL_MODEL = SentenceTransformer(get_embed_model_name(), device=device)
+    query_embedding = _embed_query(build_retrieval_query_text(payload))
 
-    if not use_legacy_single_query_retrieval():
-        query_text = build_retrieval_query_text(payload)
-        query_embedding = _RETRIEVAL_MODEL.encode(
-            [query_text],
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )[0].tolist()
+    if not legacy:
         return retrieve_personas_balanced_chroma(
             collection,
             query_embedding,
@@ -208,16 +236,9 @@ def _retrieve_filtered_personas(payload: dict, max_personas: int) -> list[dict]:
     occ_needle = str(persona_filter.get("occupation_contains", "") or "").strip()
     district_kw = district_prefix_keyword(persona_filter)
 
-    query_text = build_retrieval_query_text(payload)
     base_n = max(rk, max_personas, 20)
     mult = retrieval_fanout_multiplier(persona_filter)
     n_results = min(2000, max(base_n * mult, base_n))
-    query_embedding = _RETRIEVAL_MODEL.encode(
-        [query_text],
-        convert_to_numpy=True,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-    )[0].tolist()
     result = collection.query(
         query_embeddings=[query_embedding],
         where=where,
@@ -321,6 +342,12 @@ def run_validator(job_id: int, payload: dict) -> tuple[Path, Path, dict]:
         "--max-personas",
         str(max_personas),
     ]
+    if payload.get("primary_metric"):
+        cmd.extend(["--primary-metric", payload["primary_metric"]])
+    if payload.get("metric_weights"):
+        cmd.extend(["--metric-weights", json.dumps(payload["metric_weights"])])
+    if payload.get("seed") is not None:
+        cmd.extend(["--seed", str(payload["seed"])])
     # ollama 경로일 때만 모델 정보를 전달. llm_model 우선, 레거시 ollama_model 폴백.
     if evaluator == "ollama":
         llm_model = str(payload.get("llm_model") or payload.get("ollama_model") or "").strip()
@@ -345,8 +372,13 @@ def run_validator(job_id: int, payload: dict) -> tuple[Path, Path, dict]:
         partial_jsonl = output_dir / f"{report_json.stem.replace('.report', '')}.partial.jsonl"
 
     report_obj = json.loads(report_json.read_text(encoding="utf-8"))
+    section = report_obj["report"]
     summary = {
-        "final_winner": report_obj["report"]["final_winner"],
+        "primary_metric": section.get("primary_metric", "weighted"),
+        "decision_reason": section.get("decision_reason"),
+        "paired_interval": section.get("paired_interval"),
+        "partial": section.get("overall", {}).get("count", max_personas) < max_personas,
+        "final_winner": section["final_winner"],
         "overall": report_obj["report"]["overall"],
         "key_reasons": report_obj["report"]["key_reasons"],
         "runtime": report_obj.get("runtime", {}),

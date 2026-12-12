@@ -51,7 +51,7 @@ python scripts/build_vectordb.py --device cuda   # persona_db/ 생성
 3. 데모 변경은 [정적 빌드](docs/demo-deploy.md)를 `/ANMOK/` 경로에서 열어 검증합니다. 일반 모드에서도 검증 입력과 기존 리포트 조회가 동작하는지 확인합니다.
 4. PR에 변경 범위, 실행한 검증, 생략한 검증을 구분해 적습니다. 모의 응답과 실제 모델 측정 결과를 구분하세요.
 
-[CI 워크플로](.github/workflows/ci.yml)는 PR에서 Python 린트와 웹 빌드를 수행합니다. [Pages 워크플로](.github/workflows/demo-pages.yml)는 `master`의 프런트엔드 또는 배포 워크플로 변경을 게시합니다. 문서만 수정하면 자동 배포되지 않습니다.
+[CI 워크플로](.github/workflows/ci.yml)는 PR에서 Python 린트, 단위 테스트와 웹 빌드를 수행합니다. [Pages 워크플로](.github/workflows/demo-pages.yml)는 `master`의 프런트엔드 또는 배포 워크플로 변경을 게시합니다. 문서만 수정하면 자동 배포되지 않습니다.
 
 ## 보안·민감 정보
 

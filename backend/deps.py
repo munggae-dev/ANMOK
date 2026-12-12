@@ -10,7 +10,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from nemotron_ab import db
+# Direct script execution requires repository path setup before these imports.
+from nemotron_ab import db  # noqa: E402
 
 
 def db_path() -> Path:
@@ -19,9 +20,7 @@ def db_path() -> Path:
 
 @contextmanager
 def get_conn() -> Generator:
-    path = db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = db.get_conn(path)
+    conn = db.get_conn()
     db.init_db(conn)
     try:
         yield conn

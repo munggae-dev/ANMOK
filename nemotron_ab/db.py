@@ -1,9 +1,11 @@
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
-from typing import Any, Union
+from typing import Any
 
+from nemotron_ab import work_leases
 from nemotron_ab.db_engine import (
     ENV_DATABASE_URL,
     DBConnection,
@@ -16,7 +18,7 @@ from nemotron_ab.db_engine import (
 from nemotron_ab.paths import resolve_sqlite_file_path
 
 # 호출부 타입 힌트 호환을 위해 별칭으로 노출. 실제로는 sqlite3.Connection 또는 DBConnection.
-ConnectionLike = Union[sqlite3.Connection, DBConnection]
+ConnectionLike = sqlite3.Connection | DBConnection
 
 
 def _fetch_inserted_id(cur: Any) -> int:
@@ -124,6 +126,11 @@ def init_db(conn: ConnectionLike) -> None:
             error_message TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS job_credentials (
+            job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+            ciphertext TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS job_results (
             id {autoinc},
             job_id INTEGER NOT NULL UNIQUE,
@@ -161,6 +168,26 @@ def init_db(conn: ConnectionLike) -> None:
             total_tokens INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY(job_id) REFERENCES jobs(id)
         );
+        CREATE TABLE IF NOT EXISTS task_scores (
+            task_id INTEGER PRIMARY KEY REFERENCES job_tasks(id) ON DELETE CASCADE,
+            result_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS decision_calls (
+            task_id INTEGER NOT NULL REFERENCES job_tasks(id) ON DELETE CASCADE,
+            arm TEXT NOT NULL,
+            status TEXT NOT NULL,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(task_id, arm)
+        );
+        CREATE TABLE IF NOT EXISTS work_leases (
+            job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            task_id INTEGER NOT NULL,
+            owner TEXT NOT NULL,
+            expires_at DOUBLE PRECISION NOT NULL,
+            PRIMARY KEY(job_id, task_id)
+        );
         CREATE INDEX IF NOT EXISTS idx_job_tasks_job_status ON job_tasks(job_id, status);
         CREATE INDEX IF NOT EXISTS idx_job_tasks_status ON job_tasks(status, id);
         """
@@ -195,12 +222,17 @@ def _migrate_add_token_columns(conn: ConnectionLike) -> None:
             conn.execute(f"ALTER TABLE job_tasks ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
 
 
-def enqueue_job(conn: ConnectionLike, title: str, payload: dict[str, Any], *, status: str = "pending") -> int:
+def enqueue_job(conn: ConnectionLike, title: str, payload: dict[str, Any], *, status: str = "pending",
+                sealed_key: str | None = None) -> int:
     cur = conn.execute(
         "INSERT INTO jobs(status, title, payload_json) VALUES(?, ?, ?) RETURNING id",
         (status, title, json.dumps(payload, ensure_ascii=False)),
     )
     new_id = _fetch_inserted_id(cur)
+    if status == "preparing":
+        work_leases.assign(conn, new_id)
+    if sealed_key is not None:
+        conn.execute("INSERT INTO job_credentials(job_id, ciphertext) VALUES(?, ?)", (new_id, sealed_key))
     conn.commit()
     return new_id
 
@@ -351,6 +383,8 @@ def complete_job(
             json.dumps(summary, ensure_ascii=False),
         ),
     )
+    conn.execute("DELETE FROM work_leases WHERE job_id=?", (job_id,))
+    conn.execute("DELETE FROM job_credentials WHERE job_id=?", (job_id,))
     conn.commit()
 
 
@@ -359,10 +393,12 @@ def fail_job(conn: ConnectionLike, job_id: int, error_message: str) -> None:
         """
         UPDATE jobs
         SET status='failed', finished_at=CURRENT_TIMESTAMP, error_message=?
-        WHERE id=?
+        WHERE id=? AND status IN ('preparing','pending','running')
         """,
         (error_message, job_id),
     )
+    conn.execute("DELETE FROM work_leases WHERE job_id=?", (job_id,))
+    conn.execute("DELETE FROM job_credentials WHERE job_id=?", (job_id,))
     conn.commit()
 
 
@@ -447,6 +483,10 @@ def delete_job(conn: ConnectionLike, job_id: int) -> None:
     if status not in _DELETABLE_JOB_STATUSES:
         raise ValueError("완료 또는 실패 상태의 작업만 삭제할 수 있습니다")
 
+    for table in ("task_scores", "decision_calls"):
+        conn.execute(f"DELETE FROM {table} WHERE task_id IN (SELECT id FROM job_tasks WHERE job_id=?)", (job_id,))
+    conn.execute("DELETE FROM work_leases WHERE job_id=?", (job_id,))
+    conn.execute("DELETE FROM job_credentials WHERE job_id=?", (job_id,))
     conn.execute("DELETE FROM job_tasks WHERE job_id=?", (job_id,))
     conn.execute("DELETE FROM job_results WHERE job_id=?", (job_id,))
     conn.execute("DELETE FROM notifications WHERE job_id=?", (job_id,))
@@ -471,19 +511,20 @@ def transition_job_status(
         "UPDATE jobs SET status=? WHERE id=? AND status=?",
         (to_status, job_id, from_status),
     )
+    if from_status == "preparing" and cur.rowcount:
+        conn.execute("DELETE FROM work_leases WHERE job_id=? AND task_id=0", (job_id,))
     conn.commit()
     return int(cur.rowcount or 0) > 0
 
 
-def start_job_running(conn: ConnectionLike, job_id: int) -> None:
-    """job 을 running 으로 표시하고 started_at 을 (없을 때만) 기록.
-
-    완료/실패 상태인 job 도 status 만 다시 running 으로 덮어쓰지 않도록 호출자가
-    상태를 사전 확인해야 한다 — 본 함수는 단순 UPDATE 만 수행한다.
-    """
+def start_job_running(conn: ConnectionLike, job_id: int, payload: dict | None = None) -> None:
+    """Start a pending job without reviving terminal states."""
+    if payload is not None:
+        payload.setdefault("_timing", {}).setdefault("started_at", time.time())
     conn.execute(
-        "UPDATE jobs SET status='running', started_at=COALESCE(started_at, CURRENT_TIMESTAMP) WHERE id=?",
-        (job_id,),
+        "UPDATE jobs SET status='running', started_at=COALESCE(started_at, CAST(CURRENT_TIMESTAMP AS TEXT)), "
+        "payload_json=COALESCE(?,payload_json) WHERE id=? AND status='pending'",
+        (json.dumps(payload, ensure_ascii=False) if payload is not None else None, job_id),
     )
     conn.commit()
 
@@ -503,30 +544,36 @@ def insert_job_task(
     return new_id
 
 
-def claim_next_pending_task(conn: ConnectionLike) -> Any | None:
-    """LLM 세분화 큐: pending 태스크 1건을 running으로 선점."""
+def claim_task_batch(conn: ConnectionLike) -> tuple[list[Any], dict[str, Any]] | None:
+    """A Decisions job has a single coordinator. Other evaluators claim one task."""
     _begin_immediate(conn)
-    cur = conn.execute(
-        "SELECT * FROM job_tasks WHERE status='pending' ORDER BY id ASC LIMIT 1"
-    )
-    row = cur.fetchone()
-    if row is None:
-        conn.commit()
-        return None
-    tid = int(row["id"])
-    updated = conn.execute(
-        """
-        UPDATE job_tasks
-        SET status='running', started_at=CURRENT_TIMESTAMP, attempt=attempt+1
-        WHERE id=? AND status='pending'
-        """,
-        (tid,),
-    )
-    conn.commit()
-    if updated.rowcount == 0:
-        return None
-    cur2 = conn.execute("SELECT * FROM job_tasks WHERE id=?", (tid,))
-    return cur2.fetchone()
+    try:
+        lock = "" if _is_sqlite_conn(conn) else " FOR UPDATE OF j, t SKIP LOCKED"
+        first = conn.execute(
+            "SELECT t.*, j.payload_json AS job_payload FROM job_tasks t JOIN jobs j ON j.id=t.job_id "
+            "WHERE t.status='pending' AND j.status IN ('pending','running') ORDER BY t.id LIMIT 1" + lock
+        ).fetchone()
+        if first is None:
+            conn.commit()
+            return None
+        payload = json.loads(first["job_payload"])
+        if payload.get("evaluator") == "openai_decisions":
+            tasks = conn.execute(
+                "SELECT * FROM job_tasks WHERE job_id=? AND status='pending' ORDER BY id", (first["job_id"],)
+            ).fetchall()
+        else:
+            tasks = [first]
+        conn.executemany(
+            "UPDATE job_tasks SET status='running', started_at=CURRENT_TIMESTAMP, attempt=attempt+1 "
+            "WHERE id=? AND status='pending'",
+            [(row["id"],) for row in tasks],
+        )
+        work_leases.assign(conn, first["job_id"], [t["id"] for t in tasks])
+        start_job_running(conn, int(first["job_id"]), payload)
+        return tasks, payload
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def complete_task(
@@ -536,9 +583,10 @@ def complete_task(
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     total_tokens: int = 0,
+    result: dict[str, Any] | None = None,
 ) -> None:
-    """태스크 완료 표시. 토큰 사용량은 함께 누적 저장됩니다(재시도 시에도 덮어쓰기)."""
-    conn.execute(
+    """Commit the task and its score in the same transaction."""
+    updated = conn.execute(
         """
         UPDATE job_tasks
         SET status='completed',
@@ -547,18 +595,49 @@ def complete_task(
             prompt_tokens=?,
             completion_tokens=?,
             total_tokens=?
-        WHERE id=?
+        WHERE id=? AND status IN ('pending','running')
         """,
         (int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0), task_id),
     )
+    if updated.rowcount and result is not None:
+        conn.execute("INSERT INTO task_scores(task_id,result_json) VALUES(?,?)",
+                     (task_id, json.dumps(result, ensure_ascii=False)))
+    conn.execute("DELETE FROM work_leases WHERE task_id=?", (task_id,))
+    conn.commit()
+
+
+def task_results(conn: ConnectionLike, job_id: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT s.result_json FROM task_scores s JOIN job_tasks t ON t.id=s.task_id "
+        "WHERE t.job_id=? AND t.status='completed' ORDER BY t.id", (job_id,),
+    ).fetchall()
+    return [json.loads(row["result_json"]) for row in rows]
+
+
+def record_decision(conn, task_id, arm, status, usage=None):
+    """Commit dispatch intent before network I/O, then persist each independent response."""
+    if status == "sending":
+        changed = conn.execute(
+            "INSERT INTO decision_calls(task_id,arm,status) SELECT id,?,? FROM job_tasks "
+            "WHERE id=? AND status='running'", (arm, status, task_id),
+        )
+        if changed.rowcount != 1:
+            raise RuntimeError("작업이 만료되어 요청을 중단했습니다.")
+    else:
+        usage = usage or {}
+        conn.execute(
+            "UPDATE decision_calls SET status=?,prompt_tokens=?,completion_tokens=?,total_tokens=? "
+            "WHERE task_id=? AND arm=? AND status='sending'",
+            (status, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0),
+             usage.get("total_tokens", 0), task_id, arm),
+        )
     conn.commit()
 
 
 def job_token_totals(conn: ConnectionLike, job_id: int) -> dict[str, int]:
     """job 단위 페르소나 평가 LLM 토큰·호출 집계.
 
-    토큰은 ``status='completed'`` 태스크만 합산합니다. ``llm_call_count`` 는 완료된
-    평가 호출 수, ``task_count`` 는 동일 값(하위 호환)입니다.
+    Decisions는 안별 요청 기록의 사용량을 합산합니다. task_count는 완료된 평가 수입니다.
     """
     cur = conn.execute(
         """
@@ -586,13 +665,36 @@ def job_token_totals(conn: ConnectionLike, job_id: int) -> dict[str, int]:
             "task_count": 0,
         }
     llm_call_count = int(row["llm_call_count"])
-    return {
+    totals = {
         "prompt_tokens": int(row["prompt_tokens"]),
         "completion_tokens": int(row["completion_tokens"]),
         "total_tokens": int(row["total_tokens"]),
         "llm_call_count": llm_call_count,
         "task_count": llm_call_count,
     }
+    calls = conn.execute(
+        "SELECT c.status, COUNT(*) AS n, SUM(c.prompt_tokens) AS prompt_tokens, "
+        "SUM(c.completion_tokens) AS completion_tokens, SUM(c.total_tokens) AS total_tokens "
+        "FROM decision_calls c JOIN job_tasks t ON t.id=c.task_id WHERE t.job_id=? GROUP BY c.status",
+        (job_id,),
+    ).fetchall()
+    # A failed preflight can leave all requests unsent, with no ledger rows.
+    no_dispatch = False
+    if not calls and row["task_count"] and not llm_call_count:
+        job = fetch_job(conn, job_id)
+        no_dispatch = bool(job and json.loads(job["payload_json"]).get("evaluator") == "openai_decisions")
+    if calls or no_dispatch:
+        counts = {r["status"]: int(r["n"]) for r in calls}
+        for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            totals[field] = sum(int(r[field]) for r in calls)
+        attempted = sum(counts.values())
+        totals.update(
+            http_attempted=attempted, http_succeeded=counts.get("ok", 0),
+            http_failed=counts.get("failed", 0), http_unknown=counts.get("unknown", 0),
+            http_pending=counts.get("sending", 0), http_unsent=int(row["task_count"]) * 2 - attempted,
+            llm_call_count=attempted,
+        )
+    return totals
 
 
 def fail_task(conn: ConnectionLike, task_id: int, error_message: str) -> None:
@@ -600,10 +702,11 @@ def fail_task(conn: ConnectionLike, task_id: int, error_message: str) -> None:
         """
         UPDATE job_tasks
         SET status='failed', finished_at=CURRENT_TIMESTAMP, error_message=?
-        WHERE id=?
+        WHERE id=? AND status IN ('pending','running')
         """,
         (error_message, task_id),
     )
+    conn.execute("DELETE FROM work_leases WHERE task_id=?", (task_id,))
     conn.commit()
 
 
@@ -691,6 +794,8 @@ def claim_next_pending_job_legacy_only(conn: ConnectionLike) -> Any | None:
         """,
         (int(row["id"]),),
     )
+    if updated.rowcount:
+        work_leases.assign(conn, int(row["id"]))
     conn.commit()
     if updated.rowcount == 0:
         return None

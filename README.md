@@ -20,9 +20,7 @@ ANMOK(안목)은 광고, 가입 버튼, 앱 알림처럼 짧은 문구 두 개�
 | 샘플로 JSON과 Markdown 생성 | [파일 기반 CLI](scripts/ab_validator.py) | Python 3.11 이상과 프로젝트 의존성 |
 | 합성 페르소나 검색과 평가 | [FastAPI](backend/main.py) + [워커](nemotron_ab/worker_main.py) + [웹](frontend/) | Python, Node.js, Chroma DB, 선택한 평가 모델 |
 
-**브랜치 안내** · `master`에는 최신 웹과 정적 데모가 들어 있습니다. 이 브랜치의 API는 `mock`이 기본이며, 실제 평가는 OpenAI 호환 모델을 사용합니다. 서버에 연결할 때 웹의 **평가 모델**에서 **모의 평가** 또는 **OpenAI 호환**을 선택하세요.
-
-웹의 LAYA·OpenAI Decisions, 표본 고정, 사용자 지정 지표, 실시간 진행 알림과 지표별 서버 재집계에는 [PR #4의 백엔드](https://github.com/munggae-dev/ANMOK/pull/4)가 필요합니다. 해당 기능을 사용하려면 [작업 브랜치의 설치 안내](https://github.com/munggae-dev/ANMOK/tree/feat/laya-default-evaluator#readme)를 따르세요. 정적 데모에서는 이 중 표본 고정과 지표 전환을 브라우저 안에서 체험할 수 있습니다.
+**서버 모드** · 이 브랜치의 기본 텍스트 평가기는 [LAYA multilingual](docs/laya-evaluator.md)입니다. [OpenAI Decisions와 OpenAI 호환 모델](docs/llm-providers.md)도 지원합니다. 실제 모델이 생성한 점수도 합성 표본에 대한 추정입니다. 구매나 클릭 행동을 검증하려면 별도 사용자 실험이 필요합니다.
 
 ## 문서 안내
 
@@ -35,12 +33,15 @@ ANMOK(안목)은 광고, 가입 버튼, 앱 알림처럼 짧은 문구 두 개�
 | [평가 모델](docs/llm-providers.md) | 모델 설정과 사용량 |
 | [실행 예시와 벤치마크](docs/cli-and-benchmarks.md) | 입력 형식, 임베딩 모델 비교, Ollama와 반복 실행 |
 | [테스트](tests/README.md) · [기여](CONTRIBUTING.md) · [변경 이력](CHANGELOG.md) | 검증 방법과 개발 절차 |
+| [LAYA 설정](docs/laya-evaluator.md) | 체크포인트 설치와 장치 확인 |
+| [모델 비교](docs/benchmarks/decision-models-summary-2026-11-17.md) · [리포트 속도 측정](docs/benchmarks/decisions-pipeline-2026-12-12.md) | 동일 표본 비교, 측정 조건과 응답 재생의 한계 |
 
 ## 소스 준비
 
 ```bash
 git clone https://github.com/munggae-dev/ANMOK.git
 cd ANMOK
+git switch feat/laya-default-evaluator
 ```
 
 기존 복사본에서는 `git remote set-url origin https://github.com/munggae-dev/ANMOK.git`으로 주소만 변경할 수 있습니다. 호환성을 위해 Python 모듈 이름 `nemotron_ab`, 기본 DB 경로 `nemotron_ab/app.sqlite3`와 웹 프록시 `/_nemotron_api`를 유지합니다.
@@ -98,7 +99,7 @@ python scripts/sanity_check_vectordb.py
 
 기본 임베딩은 `BAAI/bge-m3`입니다. 검색 모델을 바꾸면 인덱스도 같은 모델로 다시 만들어야 합니다. [데이터와 메타데이터 안내](docs/vectordb-metadata.md)에서 재개와 검증 절차를 확인하세요.
 
-이 브랜치에서는 API와 워커의 작업 저장소로 SQLite를 사용하세요. 웹에서 LAYA 또는 Decisions를 선택하려면 먼저 해당 기능을 지원하는 백엔드를 설치해야 합니다.
+기본 LAYA를 실행하기 전에 [모델 파일과 장치 설정](docs/laya-evaluator.md)을 준비하세요. 컨테이너 사용 시 워커에도 모델 디렉터리를 연결해야 합니다.
 
 프로젝트 루트에서 터미널 세 개를 엽니다. API와 워커는 같은 환경변수, DB, `persona_db/`, `outputs/`를 공유해야 합니다. Python 명령은 루트의 `.env`를 자동으로 읽지 않습니다. 필요한 값은 [환경 설정 예시](.env.example)를 참고해 두 프로세스에 전달하세요.
 
@@ -139,6 +140,34 @@ curl -fsS --max-time 15 http://127.0.0.1:8010/jobs \
 ### 이미지 비교
 
 이미지 입력이 가능한 OpenAI 호환 모델을 선택하고 URL 또는 파일을 첨부하세요. 파일은 PNG, JPEG, WebP, GIF 형식으로 한 장당 최대 2MB입니다. API에서는 `POST /jobs/assets`에 `file`을 업로드한 뒤 반환된 참조를 `image_a` 또는 `image_b`에 지정합니다. 로컬 Ollama를 사용한다면 워커에서 접근 가능한 `/v1` 주소와 비전 모델을 설정하세요.
+
+## 같은 표본에서 비교하기
+
+**평가 대상**에서 기존 완료 작업을 고르면 원본의 필터와 저장된 페르소나를 재사용합니다. 새 표본은 기본적으로 연령대별 균등 배분입니다. **분포에 비례**는 필터에 맞는 합성 DB의 연령대별 인원으로 배분하며, 집계가 불가능하면 연령 구간 폭을 사용했다고 리포트에 표시합니다. 기본 만 20~50세 범위의 마지막 구간에는 만 50세만 포함됩니다.
+
+| 설정 | 동작 |
+| --- | --- |
+| `primary_metric` | `weighted` 또는 `interest`, `click_intent`, `purchase_intent`, `trust` 중 하나를 선택합니다. |
+| `metric_weights` | 네 지표의 기본 비중은 순서대로 25%, 25%, 35%, 15%입니다. 지정한 값의 합으로 정규화합니다. |
+| `sampling_mode` | `balanced` 또는 `proportional`을 선택합니다. |
+| `cohort_job_id` | 표본을 저장한 완료 작업 번호입니다. 직접 복제할 때 다시 검색하려면 `{"resample": true}`를 전달합니다. |
+
+### 통계 리포트 읽기
+
+- 평균이 높은 안과 더 많은 페르소나가 선호한 안은 다를 수 있습니다. 개별 점수가 같으면 무승부로 집계합니다. 전체 평균이 같으면 `tie`, 표본 부족이나 부분 실패로 추천이 보류되면 `inconclusive`입니다.
+- 완료 상태에서도 `report_summary.partial`을 확인하세요. 유효한 평가가 한 건도 없으면 작업은 실패합니다. 텍스트가 같은 두 안은 등록 전에 수정하세요.
+- A−B 점수 차이의 95% 구간은 평가된 쌍을 2,000회 재표집해 계산합니다. 구간에 0이 포함되면 표본 평균이 앞서는 안도 우세가 불확실합니다.
+- **비교 기준**을 바꾸면 저장된 점수로 같은 표본을 다시 집계합니다. **같은 표본으로 재검증**은 새 작업을 등록합니다. 후자는 모델에 따라 비용이 발생합니다.
+- **작업 메뉴**에서 현재 기준의 개별 점수를 CSV로, 원래 보고서를 JSON으로 저장합니다. **인쇄 · PDF**에는 현재 통계와 차트를 담습니다. 수동으로 실행하는 **AI 종합 분석**은 원래 검증 기준으로 생성합니다.
+
+| API | 용도 |
+| --- | --- |
+| `GET /jobs/{id}/events` | 작업 상태와 진행 변화를 SSE로 수신 |
+| `GET /jobs/{id}/report/statistics` | 다섯 기준의 평균, 무승부, 재표집 구간, 표본 번호별 점수 조회 |
+| `POST /jobs/{id}/clone` | 새 작업으로 재검증 |
+| `POST /jobs/{id}/report/synthesize` | 생성형 모델에 종합 분석 요청 |
+
+[통계 조회 서비스](backend/services/report_statistics.py)는 DB에 확정된 점수를 먼저 사용하고, 이전 작업은 보관된 개별 결과 JSONL을 읽습니다. 점수나 인원이 맞지 않으면 `available=false`와 사유를 반환합니다. 화면에는 원래 보고서에 남아 있는 통계만 표시됩니다. 조회 시 모델 호출이나 원본 파일 수정은 발생하지 않습니다.
 
 ## 운영 시 참고할 점
 

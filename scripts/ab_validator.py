@@ -2,7 +2,6 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
-import math
 import random
 import sys
 import time
@@ -21,18 +20,21 @@ if str(_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_ROOT_DIR))
 
 from nemotron_ab.config import get_embed_model_name  # noqa: E402
-from nemotron_ab.key_reasons import build_key_reasons  # noqa: E402
+
+# Keep the scoring helpers importable from this script for worker and benchmark users.
+from nemotron_ab.scoring import (  # noqa: E402
+    DEFAULT_METRIC_WEIGHTS,  # noqa: F401
+    METRIC_NAMES,
+    aggregate_results,
+    apply_scoring,
+    confidence_from_margin,  # noqa: F401
+    metric_weights_for_payload,
+    weighted_sum,  # noqa: F401
+)
 from nemotron_ab.torch_device import DEVICE_CHOICES, resolve_torch_device  # noqa: E402
 
 AGE_BUCKETS = ["20s", "30s", "40s", "50s"]
 BUCKET_LABEL_KO = {"20s": "20대", "30s": "30대", "40s": "40대", "50s": "50대"}
-DEFAULT_METRIC_WEIGHTS = {
-    "interest": 0.25,
-    "click_intent": 0.25,
-    "purchase_intent": 0.35,
-    "trust": 0.15,
-}
-
 PROFILE_PRESETS = {
     "small": {"min_per_bucket": 8, "max_personas": 40, "batch_size": 8},
     "standard": {"min_per_bucket": 16, "max_personas": 80, "batch_size": 12},
@@ -95,7 +97,7 @@ def normalize_personas(persona_rows: Iterable[dict]) -> list[Persona]:
         bucket = age_to_bucket(age)
         if not bucket:
             continue
-        persona_id = str(row.get("id") or row.get("persona_id") or f"persona-{idx}")
+        persona_id = str(row.get("id") or row.get("persona_id") or row.get("uuid") or f"persona-{idx}")
         personas.append(Persona(persona_id=persona_id, age=age, bucket=bucket, raw=row))
     return personas
 
@@ -159,13 +161,9 @@ def campaign_has_images(campaign: dict) -> bool:
     return False
 
 
-def _campaign_image_seed_fragment(campaign: dict) -> str:
-    parts = []
-    for key in ("image_a", "image_b"):
-        ref = campaign.get(key)
-        if isinstance(ref, dict):
-            parts.append(f"{key}:{ref.get('type')}:{ref.get('value')}")
-    return "|".join(parts)
+def identical_variants(campaign: dict) -> bool:
+    text_a, text_b = (str(campaign.get(f"text_{arm}") or "").strip() for arm in ("a", "b"))
+    return text_a == text_b and (not campaign_has_images(campaign) or campaign.get("image_a") == campaign.get("image_b"))
 
 
 def build_eval_json_schema(metrics: dict[str, float], max_reason_chars: int) -> dict:
@@ -250,20 +248,19 @@ def _hash_to_score(seed_text: str) -> int:
 
 
 def evaluate_with_mock(persona: Persona, campaign: dict, metrics: dict[str, float], seed: int) -> dict:
-    img_seed = _campaign_image_seed_fragment(campaign)
-    base_key = f"{seed}|{persona.persona_id}|{campaign['id']}|{img_seed}"
-    scores = {"A": {}, "B": {}}
+    # The job ID and arm label change on replay. Hash only the actual stimulus.
+    scores = {}
     for arm in ("A", "B"):
-        for metric in metrics.keys():
-            scores[arm][metric] = _hash_to_score(f"{base_key}|{arm}|{metric}")
-
-    weighted_a = weighted_sum(scores["A"], metrics)
-    weighted_b = weighted_sum(scores["B"], metrics)
-    winner = "A" if weighted_a >= weighted_b else "B"
-    reason = (
-        f"{persona.bucket}({persona.age}세) 기준 {winner} 안이 지표 균형에서 더 우수"
-    )
-    return {"winner": winner, "scores": scores, "reason": reason}
+        stimulus = [
+            seed,
+            persona.persona_id,
+            campaign.get("context", ""),
+            str(campaign.get(f"text_{arm.lower()}") or "").strip(),
+            campaign.get(f"image_{arm.lower()}"),
+        ]
+        key = json.dumps(stimulus, ensure_ascii=False, sort_keys=True)
+        scores[arm] = {metric: _hash_to_score(f"{key}|{metric}") for metric in metrics}
+    return apply_scoring({"scores": scores, "reason": f"{persona.age}세 모의 평가"}, metrics)
 
 
 def _extract_json_object(text: str) -> dict:
@@ -338,16 +335,6 @@ def evaluate_with_ollama(
     return {"winner": winner, "scores": scores, "reason": reason}
 
 
-def weighted_sum(score_map: dict[str, int], metric_weights: dict[str, float]) -> float:
-    return sum(score_map[k] * metric_weights[k] for k in metric_weights.keys())
-
-
-def confidence_from_margin(score_a: float, score_b: float) -> float:
-    margin = abs(score_a - score_b)
-    # 0~100 점수대 가정에서 최대 마진을 100으로 정규화
-    return min(1.0, margin / 100.0)
-
-
 def evaluate_one(
     persona: Persona,
     campaign: dict,
@@ -359,6 +346,7 @@ def evaluate_one(
     ollama_url: str,
     ollama_model: str,
     ollama_timeout_sec: int,
+    primary_metric: str = "weighted",
 ) -> dict:
     last_error = None
     for _ in range(retries + 1):
@@ -375,72 +363,11 @@ def evaluate_one(
                     ollama_model=ollama_model,
                     ollama_timeout_sec=ollama_timeout_sec,
                 )
-            score_a = weighted_sum(result["scores"]["A"], metric_weights)
-            score_b = weighted_sum(result["scores"]["B"], metric_weights)
-            result["weighted_score"] = {"A": score_a, "B": score_b}
-            result["confidence"] = confidence_from_margin(score_a, score_b)
-            return result
+            return apply_scoring(result, metric_weights, primary_metric)
         except (ValueError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
             last_error = str(e)
             continue
     return {"error": last_error or "unknown_error"}
-
-
-def aggregate_results(results: list[dict], metric_weights: dict[str, float]) -> dict:
-    by_bucket = {b: [] for b in AGE_BUCKETS}
-    for row in results:
-        by_bucket[row["bucket"]].append(row)
-
-    def summarize_rows(rows: list[dict]) -> dict:
-        if not rows:
-            return {"count": 0, "win_rate": {"A": 0.0, "B": 0.0}, "avg_score": {"A": 0.0, "B": 0.0}, "avg_confidence": 0.0}
-        wins_a = sum(1 for r in rows if r["winner"] == "A")
-        wins_b = len(rows) - wins_a
-        avg_a = sum(r["weighted_score"]["A"] for r in rows) / len(rows)
-        avg_b = sum(r["weighted_score"]["B"] for r in rows) / len(rows)
-        avg_conf = sum(r.get("confidence", 0.0) for r in rows) / len(rows)
-        return {
-            "count": len(rows),
-            "win_rate": {"A": round(wins_a / len(rows), 4), "B": round(wins_b / len(rows), 4)},
-            "avg_score": {"A": round(avg_a, 4), "B": round(avg_b, 4)},
-            "avg_confidence": round(avg_conf, 4),
-        }
-
-    summary_by_bucket = {b: summarize_rows(rows) for b, rows in by_bucket.items()}
-    all_rows = [r for rows in by_bucket.values() for r in rows]
-    overall = summarize_rows(all_rows)
-
-    # 최종 Winner: 가중 평균 점수 우선, 동점이면 승률
-    final_winner = "A"
-    if overall["avg_score"]["B"] > overall["avg_score"]["A"]:
-        final_winner = "B"
-    elif math.isclose(overall["avg_score"]["A"], overall["avg_score"]["B"]):
-        final_winner = "B" if overall["win_rate"]["B"] > overall["win_rate"]["A"] else "A"
-
-    conditional = []
-    for bucket, s in summary_by_bucket.items():
-        if s["count"] == 0:
-            continue
-        local_winner = "A" if s["avg_score"]["A"] >= s["avg_score"]["B"] else "B"
-        if local_winner != final_winner and abs(s["avg_score"]["A"] - s["avg_score"]["B"]) >= 3.0:
-            conditional.append({"bucket": bucket, "winner": local_winner, "reason": "연령대별 점수 편차 큼"})
-
-    key_reasons = build_key_reasons(
-        all_rows=all_rows,
-        overall=overall,
-        summary_by_bucket=summary_by_bucket,
-        final_winner=final_winner,
-        max_items=10,
-    )
-
-    return {
-        "metric_weights": metric_weights,
-        "summary_by_bucket": summary_by_bucket,
-        "overall": overall,
-        "final_winner": final_winner,
-        "conditional_recommendation": conditional,
-        "key_reasons": key_reasons,
-    }
 
 
 def write_json(path: Path, obj: dict) -> None:
@@ -463,7 +390,24 @@ def write_text_report(
     lines.append("")
     lines.append(f"- campaign_id: {campaign['id']}")
     lines.append(f"- final_winner: {report['final_winner']}")
+    lines.append(f"- 주 지표 · {METRIC_NAMES[report.get('primary_metric', 'weighted')]}")
+    if report.get("decision_reason"):
+        lines.append(f"- {report['decision_reason']}")
+    interval = report.get("paired_interval")
+    if interval:
+        lines.append(
+            f"- 주 지표 차이(A−B) · {interval['difference']:+.2f}점 "
+            f"(합성 표본의 95% 쌍체 부트스트랩 구간 {interval['low']:+.2f}~{interval['high']:+.2f}점)"
+        )
+    for metric, means in report.get("metric_means", {}).items():
+        lines.append(
+            f"- {METRIC_NAMES[metric]} · A {means['A']:.2f}점, B {means['B']:.2f}점 "
+            f"(가중치 {report['metric_weights'][metric]:.1%})"
+        )
     lines.append(f"- elapsed_sec: {runtime['elapsed_sec']:.3f}")
+    for name in ("total_sec", "retrieval_sec", "queue_sec", "evaluation_sec"):
+        if name in runtime:
+            lines.append(f"- {name}: {runtime[name]:.3f}")
     lines.append(f"- peak_memory_mb: {runtime['peak_memory_mb']:.2f}")
     if tokens:
         eval_calls = int(tokens.get("eval_call_count", tokens.get("task_count", 0)) or 0)
@@ -483,7 +427,7 @@ def write_text_report(
     for b in AGE_BUCKETS:
         s = report["summary_by_bucket"][b]
         lines.append(
-            f"- {b}: count={s['count']}, win_rate(A/B)={s['win_rate']['A']:.2f}/{s['win_rate']['B']:.2f}, "
+            f"- {b}: count={s['count']}, win_rate(A/B/tie)={s['win_rate']['A']:.2f}/{s['win_rate']['B']:.2f}/{s['win_rate'].get('tie', 0):.2f}, "
             f"avg_score(A/B)={s['avg_score']['A']:.2f}/{s['avg_score']['B']:.2f}"
         )
     if report["conditional_recommendation"]:
@@ -519,6 +463,7 @@ def run_campaign(
     ollama_model: str,
     ollama_timeout_sec: int,
     eval_concurrency: int,
+    primary_metric: str = "weighted",
 ) -> list[dict]:
     rows: list[dict] = []
     partial_file.parent.mkdir(parents=True, exist_ok=True)
@@ -541,6 +486,7 @@ def run_campaign(
                             ollama_url=ollama_url,
                             ollama_model=ollama_model,
                             ollama_timeout_sec=ollama_timeout_sec,
+                            primary_metric=primary_metric,
                         ): p
                         for p in batch
                     }
@@ -563,6 +509,7 @@ def run_campaign(
                         ollama_url=ollama_url,
                         ollama_model=ollama_model,
                         ollama_timeout_sec=ollama_timeout_sec,
+                        primary_metric=primary_metric,
                     )
 
             # 출력 파일 순서는 입력 순서로 고정해 재현성 유지
@@ -585,6 +532,7 @@ def run_campaign(
                         "winner": result["winner"],
                         "scores": result["scores"],
                         "weighted_score": result["weighted_score"],
+                        "primary_score": result["primary_score"],
                         "confidence": result["confidence"],
                         "reason": result["reason"],
                     }
@@ -615,6 +563,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ollama-model", default="gemma4:e4b-it-q4_K_M")
     parser.add_argument("--ollama-timeout-sec", type=int, default=120)
     parser.add_argument("--eval-concurrency", type=int, default=2)
+    parser.add_argument("--primary-metric", choices=list(METRIC_NAMES))
+    parser.add_argument("--metric-weights", type=json.loads, help="네 지표의 가중치 JSON 객체")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--retries", type=int, default=1)
     parser.add_argument("--max-reason-chars", type=int, default=80)
@@ -622,17 +572,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def build_retrieval_query(campaign: dict) -> str:
-    context = str(campaign.get("context", "") or "").strip()
-    fields = [
-        context,
-        str(campaign.get("text_a", "") or ""),
-        str(campaign.get("text_b", "") or ""),
-    ]
-    base = " ".join(part for part in fields if part).strip()
-    if campaign_has_images(campaign):
-        suffix = "이미지 포함"
-        return f"{base} {suffix}".strip() if base else suffix
-    return base
+    from nemotron_ab.persona_retrieval import build_retrieval_query_text
+
+    return build_retrieval_query_text(campaign)
 
 
 def retrieve_personas_from_vectordb(
@@ -712,7 +654,6 @@ def main() -> None:
 
     profile = PROFILE_PRESETS[args.profile]
     max_personas = args.max_personas if args.max_personas > 0 else profile["max_personas"]
-    metric_weights = DEFAULT_METRIC_WEIGHTS.copy()
     warnings: list[str] = []
 
     if not args.campaign_file.exists():
@@ -728,20 +669,33 @@ def main() -> None:
         if not args.persona_file.exists():
             raise FileNotFoundError(f"persona file not found: {args.persona_file}")
         personas = normalize_personas(load_personas(args.persona_file))
-        sampled, sample_warnings = sample_personas_by_bucket(
-            personas=personas,
-            min_per_bucket=profile["min_per_bucket"],
-            max_personas=max_personas,
-            seed=args.seed,
-        )
-        warnings.extend(sample_warnings)
+        if not personas:
+            raise ValueError("평가할 수 있는 페르소나가 없습니다.")
+        if len(personas) <= max_personas:
+            sampled = personas  # The worker already selected the cohort.
+        else:
+            sampled, sample_warnings = sample_personas_by_bucket(
+                personas=personas,
+                min_per_bucket=profile["min_per_bucket"],
+                max_personas=max_personas,
+                seed=args.seed,
+            )
+            warnings.extend(sample_warnings)
     else:
         retrieval_model = SentenceTransformer(
             get_embed_model_name(args.retrieval_model_name),
             device=resolve_torch_device(args.retrieval_device),
         )
 
+    shared_warnings = warnings
     for campaign in campaigns:
+        warnings = shared_warnings.copy()
+        primary_metric = args.primary_metric or campaign.get("primary_metric", "weighted")
+        if primary_metric not in METRIC_NAMES:
+            raise ValueError("지원하지 않는 주 지표입니다.")
+        metric_weights = metric_weights_for_payload(
+            campaign if args.metric_weights is None else {"metric_weights": args.metric_weights}
+        )
         required = {"id", "text_a", "text_b", "context"}
         if not required.issubset(set(campaign.keys())):
             raise ValueError(f"campaign format invalid: required keys {sorted(required)}")
@@ -783,8 +737,13 @@ def main() -> None:
             ollama_model=args.ollama_model,
             ollama_timeout_sec=args.ollama_timeout_sec,
             eval_concurrency=args.eval_concurrency,
+            primary_metric=primary_metric,
         )
-        report = aggregate_results(rows, metric_weights=metric_weights)
+        report = aggregate_results(
+            rows, metric_weights=metric_weights, primary_metric=primary_metric,
+            failed_count=len(sampled) - len(rows), expected_count=args.max_personas or None,
+            identical=identical_variants(campaign),
+        )
 
         current, peak = tracemalloc.get_traced_memory()
         del current

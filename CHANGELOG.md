@@ -13,6 +13,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning asp
 - 웹 리포트는 두 안의 평균, 무승부, 연령대별 결과와 표본의 불확실성을 표시합니다. 지원하는 데이터가 있으면 CSV, 원본 JSON, 인쇄·PDF를 사용할 수 있습니다.
 - 실제 서버의 기능 범위와 준비물은 각 브랜치의 [README](README.md)에 정리했습니다.
 
+### 작업 브랜치의 평가 서버
+
+- LAYA 기본 평가기, OpenAI Decisions 요청별 사용량, 큐 중단 복구와 점수 저장을 추가했습니다.
+- 기존 표본 재사용, 연령대별 비례 배분, 주 지표·가중치 선택과 불완전한 표본의 추천 보류를 지원합니다.
+- `GET /jobs/{id}/report/statistics`에서 저장된 개별 점수 쌍을 다섯 기준으로 집계합니다. 검증에 실패하면 기존 집계만 표시합니다.
+
 ## 이전 변경 기록
 
 ### Added

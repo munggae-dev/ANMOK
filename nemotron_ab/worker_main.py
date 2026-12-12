@@ -3,7 +3,7 @@ import signal
 import threading
 from pathlib import Path
 
-from nemotron_ab import db
+from nemotron_ab import db, work_leases
 from nemotron_ab.db_engine import is_sqlite, resolve_database_url
 from nemotron_ab.queue_worker import run_worker_loop, run_worker_tick
 
@@ -56,11 +56,13 @@ def main() -> None:
     target = _resolve_worker_target(args)
     conn = db.get_conn(target)
     db.init_db(conn)
+    label = str(target) if isinstance(target, Path) else target.split(":", 1)[0]
     print(
-        f"[worker] started db={target} interval={args.poll_interval_sec}s "
+        f"[worker] started db={label} interval={args.poll_interval_sec}s "
         f"max_jobs_per_tick={args.max_jobs_per_tick} task_parallelism={args.task_parallelism}"
     )
     if args.once:
+        work_leases.recover_expired(conn)
         processed = run_worker_tick(
             conn=conn,
             max_jobs=args.max_jobs_per_tick,

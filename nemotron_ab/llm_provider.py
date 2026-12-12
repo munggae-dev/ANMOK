@@ -78,7 +78,7 @@ def resolve_llm_config(
     )
 
 
-def make_chat_llm(config: LLMConfig, *, response_format_json: bool = False) -> Any:
+def make_chat_llm(config: LLMConfig, *, response_format_json: bool = False, max_retries: int | None = None) -> Any:
     """OpenAI-호환 ChatOpenAI 인스턴스를 생성합니다.
 
     `response_format_json=True` 인 경우 응답을 JSON 객체로 강제합니다.
@@ -96,6 +96,8 @@ def make_chat_llm(config: LLMConfig, *, response_format_json: bool = False) -> A
         "api_key": config.api_key,
         **extra,
     }
+    if max_retries is not None:
+        kwargs["max_retries"] = max_retries
     if config.request_timeout_sec is not None:
         kwargs["timeout"] = config.request_timeout_sec
     return ChatOpenAI(**kwargs)

@@ -9,6 +9,7 @@ from nemotron_ab.persona_retrieval import (
     chroma_where_for_bucket,
     merge_rows_round_robin,
     retrieval_pool_capacity,
+    retrieve_personas_balanced_chroma,
 )
 
 
@@ -30,8 +31,7 @@ def test_chroma_where_for_bucket_includes_sex():
     pf = {"age_min": 19, "age_max": 59, "sex": "female"}
     where = chroma_where_for_bucket(pf, "30s")
     assert where is not None
-    assert {"age": {"$gte": 30}} in where["$and"]
-    assert {"age": {"$lte": 39}} in where["$and"]
+    assert {"age": {"$in": list(range(30, 40))}} in where["$and"]
     assert {"sex": "female"} in where["$and"]
 
 
@@ -50,3 +50,30 @@ def test_merge_rows_round_robin_stops_at_max():
     per_bucket = {b: [{"uuid": f"{b}-{i}"} for i in range(5)] for b in ("20s", "30s", "40s", "50s")}
     merged = merge_rows_round_robin(per_bucket, max_personas=6)
     assert len(merged) == 6
+
+
+def test_parallel_queries_keep_seeded_bucket_order():
+    import threading
+
+    barrier = threading.Barrier(4, timeout=3)
+
+    class Collection:
+        def query(self, *, where, **kwargs):
+            ages = where["age"]["$in"]
+            barrier.wait()
+            return {
+                "ids": [[str(a) for a in ages]],
+                "metadatas": [[{"age": a} for a in ages]],
+                "documents": [[""] * len(ages)],
+            }
+
+    payload = {"persona_filter": {"age_min": 24, "age_max": 50}, "seed": 42}
+    rows = retrieve_personas_balanced_chroma(Collection(), [], payload, max_personas=10)
+    import random
+
+    rng = random.Random(42)
+    buckets = {}
+    for key, lo, hi in [("20s", 24, 29), ("30s", 30, 39), ("40s", 40, 49), ("50s", 50, 50)]:
+        buckets[key] = [{"age": a} for a in range(lo, hi + 1)]
+        rng.shuffle(buckets[key])
+    assert [r["age"] for r in rows] == [r["age"] for r in merge_rows_round_robin(buckets, 10)]

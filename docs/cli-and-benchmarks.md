@@ -24,6 +24,8 @@ python scripts/ab_validator.py \
 | `--evaluator` | CLI는 `mock` 또는 `ollama`를 사용합니다. 이미지 평가에는 웹의 비전 모델을 사용하세요. |
 | `--seed` | 추출 순서 재현에 사용합니다. 후보 집합이 바뀌면 같은 시드도 다른 표본을 고릅니다. |
 
+이 브랜치의 CLI는 `--primary-metric purchase_intent`와 `--metric-weights`도 지원합니다. 가중치 인자는 `'{"interest":25,"click_intent":25,"purchase_intent":35,"trust":15}'` 형식의 JSON입니다. [LAYA](laya-evaluator.md)와 Decisions를 쓰려면 API와 워커를 실행하세요.
+
 ## Ollama로 텍스트 평가
 
 Ollama에 설치한 모델 이름을 지정하세요. CLI의 기본 주소는 `http://localhost:11434/api/generate`이며 웹 평가기의 OpenAI 호환 주소는 `http://localhost:11434/v1`입니다.

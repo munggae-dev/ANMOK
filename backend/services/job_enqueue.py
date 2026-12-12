@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 from fastapi import HTTPException
@@ -24,6 +25,8 @@ def finalize_payload_after_enqueue(job_id: int, payload: dict[str, Any]) -> dict
         with get_conn() as conn:
             db.fail_job(conn, job_id, str(e))
         raise HTTPException(400, str(e)) from e
+    # Clones start a fresh clock. Never reuse a previous run's timestamps.
+    normalized["_timing"] = {"accepted_at": time.time()}
     with get_conn() as conn:
         db.update_job_payload(conn, job_id, normalized)
     return normalized

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi import APIRouter, BackgroundTasks, File, Header, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 
 from backend.deps import get_conn
 from backend.schemas.jobs import JobCloneOptions, JobCreate, SynthesizeReportBody
@@ -17,8 +20,10 @@ from backend.services.job_validation import (
     validate_nemotron_persona_filter_enums,
     validate_variant_inputs,
 )
+from backend.services.report_statistics import report_statistics
 from nemotron_ab import db
 from nemotron_ab.campaign_assets import resolve_image_file_path, save_upload_to_staging
+from nemotron_ab.job_credentials import seal_key
 from nemotron_ab.job_tasks_worker import purge_job_output_dir, try_finalize_job
 from nemotron_ab.llm_usage import build_job_llm_usage
 from nemotron_ab.report_synthesis import (
@@ -69,8 +74,29 @@ def get_job_variant_image(job_id: int, variant: str):
     raise HTTPException(404, "이미지 없음")
 
 
+def _credential_for_enqueue(evaluator: str, api_key: str | None) -> str | None:
+    if evaluator != "openai_decisions":
+        return None
+    key = (api_key or "").strip()
+    if not key or len(key) > 4096 or not key.isascii() or not all(33 <= ord(c) <= 126 for c in key):
+        raise HTTPException(400, "OpenAI Decisions 평가에 사용할 API 키를 입력하세요.")
+    return seal_key(key)
+
+
+def _prepare_reuse(conn, payload):
+    if payload.get("cohort_job_id"):
+        from nemotron_ab.cohorts import prepare_reuse
+
+        try:
+            prepare_reuse(conn, payload)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("", status_code=201)
-async def create_job(body: JobCreate, background_tasks: BackgroundTasks) -> dict[str, int]:
+async def create_job(
+    body: JobCreate, background_tasks: BackgroundTasks, x_openai_api_key: str | None = Header(default=None)
+) -> dict[str, int]:
     validate_variant_inputs(body.text_a, body.image_a, "안 A")
     validate_variant_inputs(body.text_b, body.image_b, "안 B")
     validate_image_in(body.image_a)
@@ -79,15 +105,17 @@ async def create_job(body: JobCreate, background_tasks: BackgroundTasks) -> dict
         raise HTTPException(400, "age_min must be <= age_max")
     validate_nemotron_persona_filter_enums(body.persona_filter.model_dump())
     payload = payload_from_create(body)
+    sealed_key = _credential_for_enqueue(body.evaluator, x_openai_api_key)
     if body.use_llm_task_queue:
         with get_conn() as conn:
-            job_id = db.enqueue_job(conn, body.title, payload, status="preparing")
+            _prepare_reuse(conn, payload)
+            job_id = db.enqueue_job(conn, body.title, payload, status="preparing", sealed_key=sealed_key)
         payload = finalize_payload_after_enqueue(job_id, payload)
         background_tasks.add_task(finalize_llm_enqueue_async, job_id, body.title, payload)
         return {"id": job_id}
 
     with get_conn() as conn:
-        job_id = db.enqueue_job(conn, body.title, payload)
+        job_id = db.enqueue_job(conn, body.title, payload, status="preparing")
         db.add_notification(
             conn,
             job_id,
@@ -96,6 +124,8 @@ async def create_job(body: JobCreate, background_tasks: BackgroundTasks) -> dict
             "작업 큐에 추가되었습니다(레거시 서브프로세스 경로).",
         )
     finalize_payload_after_enqueue(job_id, payload)
+    with get_conn() as conn:
+        db.transition_job_status(conn, job_id, from_status="preparing", to_status="pending")
     return {"id": job_id}
 
 
@@ -170,6 +200,7 @@ def get_job(job_id: int) -> dict[str, Any]:
             str(d["started_at"]) if d.get("started_at") is not None else None,
             str(d["created_at"]) if d.get("created_at") is not None else None,
             breakdown,
+            finished_at=d.get("finished_at"),
         )
         if prog is not None:
             d["progress"] = prog
@@ -179,6 +210,36 @@ def get_job(job_id: int) -> dict[str, Any]:
         else:
             d["tokens"] = build_job_llm_usage(db.job_token_totals(conn, job_id))
         return d
+
+
+@router.get("/{job_id}/events")
+async def job_events(job_id: int):
+    """Send changes only. The client reads the report once the worker has committed it."""
+    async def changes():
+        with get_conn() as conn:
+            previous = None
+            version = None
+            while True:
+                if isinstance(conn, sqlite3.Connection):
+                    current = conn.execute("PRAGMA data_version").fetchone()[0]
+                    if current == version:
+                        await asyncio.sleep(0.2)
+                        continue
+                    version = current
+                row = conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+                status = row["status"] if row else "missing"
+                state = (status, db.job_task_status_counts(conn, job_id))
+                if state != previous:
+                    yield f"data: {status}\n\n"
+                    previous = state
+                if status in ("completed", "failed", "missing"):
+                    break
+                await asyncio.sleep(0.2)
+
+    return StreamingResponse(
+        changes(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.delete("/{job_id}", status_code=200)
@@ -218,6 +279,7 @@ async def clone_job(
     job_id: int,
     body: JobCloneOptions | None,
     background_tasks: BackgroundTasks,
+    x_openai_api_key: str | None = Header(default=None),
 ) -> dict[str, int]:
     """완료·실패·기타 모든 상태의 job을 원본 payload 그대로 새 job으로 복제 등록한다."""
     with get_conn() as conn:
@@ -237,15 +299,21 @@ async def clone_job(
     else:
         new_title = f"{original_title} (복제)" if original_title else "복제된 작업"
 
+    sealed_key = _credential_for_enqueue(payload.get("evaluator", ""), x_openai_api_key)
     use_llm_task_queue = bool(payload.get("use_llm_task_queue", True))
     new_payload = dict(payload)
     new_payload["title"] = new_title
 
+    new_payload.pop("cohort", None)
+    new_payload.pop("cohort_job_id", None)
     with get_conn() as conn:
         if use_llm_task_queue:
-            new_job_id = db.enqueue_job(conn, new_title, new_payload, status="preparing")
+            if (not body or not body.resample) and db.job_has_tasks(conn, job_id) and db.fetch_job(conn, job_id)["status"] == "completed":
+                new_payload["cohort_job_id"] = job_id
+                _prepare_reuse(conn, new_payload)
+            new_job_id = db.enqueue_job(conn, new_title, new_payload, status="preparing", sealed_key=sealed_key)
         else:
-            new_job_id = db.enqueue_job(conn, new_title, new_payload)
+            new_job_id = db.enqueue_job(conn, new_title, new_payload, status="preparing")
             db.add_notification(
                 conn,
                 new_job_id,
@@ -261,6 +329,9 @@ async def clone_job(
             finalize_llm_enqueue_async, new_job_id, new_title, finalized_payload
         )
 
+    else:
+        with get_conn() as conn:
+            db.transition_job_status(conn, new_job_id, from_status="preparing", to_status="pending")
     return {"id": new_job_id}
 
 
@@ -272,8 +343,9 @@ def get_partial_evaluations(job_id: int) -> dict[str, Any]:
         if row is None:
             raise HTTPException(404, "job not found")
         res = db.fetch_job_result(conn, job_id)
+        live_rows = db.task_results(conn, job_id)
     partial_path = str(res["partial_jsonl_path"]) if res else None
-    raw_rows = load_job_partial_eval_rows(job_id, partial_jsonl_path=partial_path)
+    raw_rows = live_rows or (load_job_partial_eval_rows(job_id, partial_jsonl_path=partial_path) if res else [])
     compact, meta = build_persona_evaluations_payload(raw_rows)
     return {
         "rows": compact,
@@ -292,3 +364,13 @@ def get_report(job_id: int) -> dict[str, Any]:
         if not path.exists():
             raise HTTPException(404, "report file missing")
         return json.loads(path.read_text(encoding="utf-8"))
+
+
+@router.get("/{job_id}/report/statistics")
+def get_report_statistics(job_id: int) -> dict[str, Any]:
+    """기존 표본의 점수를 다섯 기준으로 비교합니다. 저장된 보고서를 변경하지 않습니다."""
+    with closing(db.get_conn()) as conn:
+        result = report_statistics(conn, job_id)
+    if result is None:
+        raise HTTPException(404, "report not available")
+    return result

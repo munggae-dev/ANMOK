@@ -68,7 +68,7 @@ def district_prefix_keyword(persona_filter: dict[str, Any]) -> str:
     province = normalize_province(str(persona_filter.get("province", "") or ""))
     district_raw = str(persona_filter.get("district", "") or "").strip()
     if not district_raw or not province:
-        return ""
+        return district_raw
     # 사용자가 full token을 넣은 경우 그대로 사용
     if "-" in district_raw:
         return district_raw

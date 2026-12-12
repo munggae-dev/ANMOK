@@ -2,3 +2,4 @@
 -r backend/requirements.txt
 chromadb>=0.5.0
 sentence-transformers>=3.0.0
+psycopg[binary]>=3.1
