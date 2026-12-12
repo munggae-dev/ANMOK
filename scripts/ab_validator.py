@@ -459,7 +459,7 @@ def write_text_report(
     tokens: dict | None = None,
 ) -> None:
     lines = []
-    lines.append("# Nemotron Persona Marketing Validation Report")
+    lines.append("# ANMOK · A/B 평가 보고서")
     lines.append("")
     lines.append(f"- campaign_id: {campaign['id']}")
     lines.append(f"- final_winner: {report['final_winner']}")
@@ -594,7 +594,7 @@ def run_campaign(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Nemotron-AB: 단문·이미지 A/B 평가 (Nemotron-Personas-Korea 기반)")
+    parser = argparse.ArgumentParser(description="ANMOK · 단문·이미지 A/B 평가 (Nemotron-Personas-Korea 기반)")
     parser.add_argument("--persona-source", choices=["file", "vectordb"], default="file")
     parser.add_argument("--persona-file", type=Path, default=Path("target_personas_20_59.jsonl"))
     parser.add_argument("--db-path", type=Path, default=Path("persona_db"))

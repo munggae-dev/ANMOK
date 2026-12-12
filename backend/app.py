@@ -10,7 +10,7 @@ from backend.routers import health, jobs, meta, notifications
 
 
 def create_app() -> FastAPI:
-    application = FastAPI(title="Nemotron Marketing API", version="0.1.0")
+    application = FastAPI(title="ANMOK API", version="0.1.0")
     origins = os.environ.get(
         "CORS_ORIGINS",
         "http://localhost:3000,http://127.0.0.1:3000",

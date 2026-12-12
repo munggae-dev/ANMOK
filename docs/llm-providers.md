@@ -1,6 +1,6 @@
 # LLM 프로바이더
 
-Nemotron-AB 는 **OpenAI 호환 엔드포인트** 라면 어떤 백엔드든 동일 코드 경로로
+ANMOK은 **OpenAI 호환 엔드포인트** 라면 어떤 백엔드든 동일 코드 경로로
 사용할 수 있습니다. 핵심 모듈은 `nemotron_ab/llm_provider.py` 입니다.
 
 ```

@@ -1,6 +1,6 @@
 # UI 데모 배포
 
-FastAPI·워커·Chroma·Ollama 없이 Nemotron-AB **UI만** 배포하는 방법입니다.
+FastAPI·워커·Chroma·Ollama 없이 ANMOK **UI만** 배포하는 방법입니다.
 
 ## 배포 방식 비교
 
@@ -24,7 +24,7 @@ npm ci
 npm run build:demo:static
 
 # 프로젝트 페이지 (username.github.io/repo-name/) — basePath 필수
-NEXT_PUBLIC_BASE_PATH=/nemotron-ab npm run build:demo:static
+NEXT_PUBLIC_BASE_PATH=/ANMOK npm run build:demo:static
 ```
 
 로컬 미리보기:

@@ -1,6 +1,6 @@
 # tests/
 
-Nemotron-AB 의 단위/통합 테스트 모음입니다. Phase 1·2·3 검증 시나리오(일반화 A/B
+ANMOK의 단위/통합 테스트 모음입니다. Phase 1·2·3 검증 시나리오(일반화 A/B
 스키마, LLM provider 추상화, 토큰 추적, 프롬프트 프로파일/캡, DB SA Core 호환
 wrapper / Postgres 지원)를 재현 가능한 형태로 정리했습니다.
 

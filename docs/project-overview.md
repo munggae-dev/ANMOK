@@ -1,4 +1,4 @@
-# 프로젝트 개요 (Nemotron-AB)
+# 프로젝트 개요 (ANMOK)
 
 NVIDIA **Nemotron-Personas-Korea**에서 추출한 만 19~59세 페르소나를 **Chroma 벡터 DB**로 검색하고, **OpenAI 호환 LLM**(Ollama `/v1`, OpenAI, 그 외 호환 엔드포인트) 또는 **mock**으로 **단문(텍스트)·이미지 A/B 변형**을 페르소나 관점에서 점수화·집계하는 오픈소스 도구입니다. 마케팅 카피뿐 아니라 UI 카피, 알림·공지 문구, 이미지 등 짧은 콘텐츠 A/B 가 모두 적용 대상입니다.
 

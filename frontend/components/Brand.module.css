@@ -1,0 +1,30 @@
+.brand, .mark, .mobile {
+  color: var(--primary);
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: .025em;
+  flex-shrink: 0;
+}
+.brand:hover, .mark:hover, .mobile:hover { text-decoration: none; }
+.brand {
+  display: grid;
+  grid-template-columns: 30px auto;
+  gap: 7px 9px;
+  align-items: center;
+  margin: 1px 0 0 8px;
+}
+.brand strong { font-size: 20px; font-weight: 800; }
+.brand img { width: 30px; height: 30px; }
+.brand span {
+  grid-column: 1 / -1;
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  font-weight: 550;
+  letter-spacing: -.01em;
+}
+.mark { display: grid; place-items: center; width: 40px; height: 40px; }
+.mobile { display: none; }
+@media (max-width: 760px) {
+  .mobile { display: inline-flex; align-items: center; gap: 6px; font-size: 16px; }
+  .mobile img { width: 24px; height: 24px; }
+}

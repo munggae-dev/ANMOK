@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { Brand } from "./Brand";
 import { usePathname } from "next/navigation";
 import type { Theme } from "@/lib/theme";
 
@@ -28,16 +29,7 @@ export function Sidebar({ collapsed, onToggle, theme, onToggleTheme }: SidebarPr
   return (
     <aside className={`sidebar${collapsed ? " sidebar--collapsed" : ""}`} aria-expanded={!collapsed}>
       <div className="sidebar-head">
-        {collapsed ? (
-          <Link href="/" className="sidebar-brand-mark" title="Nemotron-AB">
-            N
-          </Link>
-        ) : (
-          <div className="sidebar-brand">
-            <h1>Nemotron-AB</h1>
-            <p>단문·이미지 A/B 평가</p>
-          </div>
-        )}
+        <Brand compact={collapsed} />
         <button
           type="button"
           className="sidebar-toggle"

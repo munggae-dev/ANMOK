@@ -1,4 +1,4 @@
-# Contributing to Nemotron-AB
+# Contributing to ANMOK
 
 기여해 주셔서 감사합니다. 본 문서는 개발 환경 구성, 코드 스타일, 커밋·PR 절차를 정리합니다.
 

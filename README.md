@@ -1,8 +1,10 @@
-# Nemotron-AB
+# ANMOK
+
+**AI 페르소나 A/B 테스트** · [웹 데모](https://munggae-dev.github.io/ANMOK/) · [GitHub](https://github.com/munggae-dev/ANMOK)
 
 > NVIDIA `Nemotron-Personas-Korea` 기반 한국인 페르소나에 **단문(텍스트) 또는 이미지 A/B 변형**을 노출하고 LLM 으로 시뮬레이션 평가하는 오픈소스 도구입니다. 마케팅 카피뿐 아니라 공지 문구, UI 카피, 알림 메시지, 제품 설명, 이미지 등 짧은 콘텐츠 A/B 라면 어떤 것이든 적용할 수 있습니다.
 
-**English short summary** — Nemotron-AB scores short-text and/or image A/B variants against synthetic Korean personas (ages 19–59) from NVIDIA's `Nemotron-Personas-Korea` dataset. It is domain-agnostic: marketing copy, in-product UI strings, notifications, internal announcements, image creatives — anything short fits. The stack ships a FastAPI backend, a Next.js dashboard, a SQLite-backed job queue, and a worker that calls a local Ollama LLM (with optional vision) through LangChain. Results are aggregated into JSON/Markdown reports per job.
+**English short summary** — ANMOK scores short-text and/or image A/B variants against synthetic Korean personas (ages 19–59) from NVIDIA's `Nemotron-Personas-Korea` dataset. It is domain-agnostic: marketing copy, in-product UI strings, notifications, internal announcements, image creatives — anything short fits. The stack ships a FastAPI backend, a Next.js dashboard, a SQLite-backed job queue, and a worker that calls a local Ollama LLM (with optional vision) through LangChain. Results are aggregated into JSON/Markdown reports per job.
 
 ## 주요 기능
 
@@ -95,7 +97,7 @@ cd frontend
 npm ci
 npm run build:demo:static
 # 프로젝트 페이지( /저장소이름/ )인 경우:
-# NEXT_PUBLIC_BASE_PATH=/nemotron-ab npm run build:demo:static
+# NEXT_PUBLIC_BASE_PATH=/ANMOK npm run build:demo:static
 # 산출물: frontend/out/ → Pages·S3·Cloudflare Pages에 업로드
 ```
 
@@ -112,19 +114,19 @@ docker compose -f docker-compose.demo.yml up --build
 **브라우저 `ERR_CONNECTION_REFUSED`(포트 3000)** — Next 서버가 꺼진 상태입니다. `npm run dev` 가 떠 있는지 확인하세요.  
 **폼 제출만 실패·`8010 ERR_CONNECTION_RESET`** — `.env.local`에 **`NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8010` 이 남아 있으면**, 브라우저(PC의 8010)로 직접 붙습니다. 원격 작업만 포워딩한 경우 **그 줄을 삭제**(기본 프록시 사용)하고 `npm run dev` 재시작. API가 같은 머신의 다른 포트면 `API_INTERNAL_URL` 로 맞춥니다.
 
-#### `nemotron-mini` → Nemotron-AB 이름 변경 후 로컬 맞추기
+#### ANMOK 저장소로 이전하기
 
-저장소·패키지 이름을 바꾼 뒤 로컬만 예전 설정이 남으면 아래 증상이 납니다.
+기존에 복제한 저장소는 원격 주소만 갱신하면 됩니다. 데이터베이스와 작업 폴더는 기존 경로를 유지할 수 있습니다.
 
 | 증상 | 조치 |
 |------|------|
-| `git push` / `Repository not found` | GitHub에서 저장소를 `nemotron-ab` 등으로 바꿨다면 원격 URL 갱신: `git remote set-url origin https://github.com/munggae-dev/nemotron-ab.git` |
+| `git push` / `Repository not found` | `git remote set-url origin https://github.com/munggae-dev/ANMOK.git` |
 | `ModuleNotFoundError: No module named 'app'` | 프로젝트 **루트**에서 `pip install -e .` (또는 `venv` 활성화). 레거시 `from app.*` 는 루트의 `app/` 호환 패키지로 동작 |
 | `No module named 'nemotron_ab'` / `chromadb` | 시스템 Python 대신 `./venv/bin/python -m nemotron_ab.worker_main` 사용 |
 | UI만 API 연결 실패 | `frontend/.env.local` 에서 `NEXT_PUBLIC_API_BASE_URL` **주석 처리** 후 `npm run dev` 재시작 |
 | Docker 이전 이미지 | `docker compose build --no-cache` 후 `docker compose up` |
 
-작업 디렉터리 폴더명(`nemotron-mini`)은 Python 패키지명(`nemotron_ab`)과 무관합니다. **루트에서 venv + `pip install -e .`** 만 맞으면 됩니다.
+기존 스크립트와의 호환성을 위해 Python 모듈 경로는 `nemotron_ab`를 유지합니다. 프로젝트 루트에서 가상환경을 활성화하고 `pip install -e .`로 설치하세요.
 
 #### 포트포워딩 / 원격 개발 (SSH 등)
 
