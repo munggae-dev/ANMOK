@@ -1,63 +1,131 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { isDemoExample } from "@/lib/demo-mode";
+import { useEffect, useState } from "react";
 import { ConfirmDeleteJobDialog } from "@/components/ConfirmDeleteJobDialog";
 import { JobsSearchField } from "@/components/JobsSearchField";
-import { apiDelete, apiGet, type JobRow, type JobsListPage } from "@/lib/api";
+import { apiDelete, apiGet, type JobRow, type JobsListPage, type ReportSummary } from "@/lib/api";
+import { GOAL_LABELS, type Goal, type PairedInterval } from "@/lib/experiment";
 import { formatWhen, isJobDeletable, isPartial, reportDuration } from "@/lib/job-display";
-import { resultLabel } from "@/lib/experiment";
 import { useLazySearch } from "@/lib/use-lazy-search";
+import styles from "./CompletedReportsPanel.module.css";
 
 const PAGE_SIZE = 10;
 
+type SavedSummary = ReportSummary & {
+  primary_metric?: Goal;
+  paired_interval?: PairedInterval | null;
+};
+
+function ReportEntry({ job, onDelete }: { job: JobRow; onDelete: () => void }) {
+  const summary: SavedSummary | null | undefined = job.report_summary;
+  const overall = summary?.overall;
+  const n = overall?.count ?? summary?.funnel?.flow?.scored_personas;
+  const selected = summary?.funnel?.flow?.selected_personas;
+  const partial = isPartial(job) || (selected != null && n != null && n < selected);
+  const goal = summary?.primary_metric;
+  const goalLabel = goal && Object.hasOwn(GOAL_LABELS, goal) ? GOAL_LABELS[goal] : "평균 점수";
+  const means = overall?.avg_score;
+  const valid = means && [means.A, means.B].every(score => Number.isFinite(score) && score >= 0 && score <= 100);
+  const diff = valid ? means.A - means.B : null;
+  const interval = summary?.paired_interval;
+  const uncertain = interval && Number.isFinite(interval.low) && Number.isFinite(interval.high)
+    && interval.low <= 0 && interval.high >= 0;
+  const held = partial || (n != null && n < 8) || summary?.final_winner === "inconclusive";
+  const tie = !held && (summary?.final_winner === "tie" || diff === 0);
+  const lead = !held && !tie && diff != null ? (diff > 0 ? "A" : "B") : null;
+  const gap = diff == null ? "" : Math.abs(diff) < 0.005 ? "0.01점 미만" : `+${Math.abs(diff).toFixed(2)}점`;
+  const title = job.title || `작업 #${job.id}`;
+  const url = `/jobs/${job.id}`;
+  const duration = reportDuration(job);
+  return (
+    <li className={styles.entry}>
+      <div className={styles.identity}>
+        <div className={styles.caption}>
+          <span>#{job.id}</span>
+          {n != null && <span>{partial && selected != null && selected > n ? `${selected}명 중 ` : ""}{n}명 평가</span>}
+          {partial && <span className={styles.warning}>부분 완료</span>}
+        </div>
+        <Link className={styles.title} href={url}>{title}</Link>
+        <div className={styles.caption}>
+          {job.finished_at && <span>{formatWhen(job.finished_at)} 완료</span>}
+          {duration !== "—" && <span>소요 {duration}</span>}
+        </div>
+      </div>
+      <div className={styles.scores}>
+        <span className={styles.metric}>{goalLabel}</span>
+        {valid ? (["A", "B"] as const).map(arm => (
+          <div className={styles.score} data-arm={arm} key={arm}>
+            <b>{arm}</b>
+            <div className={styles.track} aria-hidden><div style={{ width: `${means[arm]}%` }} /></div>
+            <strong>{means[arm].toFixed(2)}</strong>
+          </div>
+        )) : <span className={styles.unavailable}>점수 정보 없음</span>}
+      </div>
+      <div className={styles.result}>
+        <strong data-arm={lead ?? undefined}>{held ? "추천 보류" : tie ? "무승부" : lead ? `${lead} ${gap}` : "차이 정보 없음"}</strong>
+        {lead && uncertain && <small className={styles.warning}>우세 불확실</small>}
+      </div>
+      <div className={styles.actions}>
+        <Link href={url} aria-label={`#${job.id} 통계 리포트 열기`}>리포트 열기</Link>
+        <Link href={`/jobs/new?fromJob=${job.id}`} aria-label={`#${job.id} 복제·수정`}>복제·수정</Link>
+        {isJobDeletable(job.status) && !isDemoExample(job.id) && (
+          <button type="button" onClick={onDelete} aria-label={`#${job.id} 삭제`}>삭제</button>
+        )}
+      </div>
+    </li>
+  );
+}
+
 export function CompletedReportsPanel() {
   const search = useLazySearch();
-  const [page, setPage] = useState(1);
+  const term = search.query.replace(/^#(?=\d+$)/, "");
+  const [position, setPosition] = useState({ term: "", page: 1 });
+  const page = position.term === term ? position.page : 1;
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [total, setTotal] = useState(0);
+  const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<JobRow | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
 
-  useEffect(() => {
-    setPage(1);
-  }, [search.query]);
+  useEffect(() => { setPosition({ term, page: 1 }); }, [term]);
 
-  const load = useCallback(async () => {
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setErr(null);
-    const offset = (page - 1) * PAGE_SIZE;
     const params = new URLSearchParams({
-      omit_payload: "true",
-      include_total: "true",
-      limit: String(PAGE_SIZE),
-      offset: String(offset),
-      status: "completed",
+      omit_payload: "true", include_total: "true", limit: String(PAGE_SIZE),
+      offset: String((page - 1) * PAGE_SIZE), status: "completed",
     });
-    if (search.query) params.set("q", search.query);
-    try {
-      const data = await apiGet<JobsListPage>(`/jobs?${params.toString()}`);
+    if (term) params.set("q", term);
+    apiGet<JobsListPage>(`/jobs?${params}`).then(data => {
+      if (cancelled) return;
+      const last = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+      if (page > last) {
+        setPosition({ term, page: last });
+        return;
+      }
       setJobs(data.items);
       setTotal(data.total);
-    } catch (e: unknown) {
+      setLoading(false);
+    }).catch((e: unknown) => {
+      if (cancelled) return;
       setErr(e instanceof Error ? e.message : String(e));
       setJobs([]);
       setTotal(0);
-    } finally {
       setLoading(false);
-    }
-  }, [page, search.query]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+    });
+    return () => { cancelled = true; };
+  }, [page, term, revision]);
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const rangeStart = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
-  const rangeEnd = total === 0 ? 0 : Math.min(page * PAGE_SIZE, total);
+  const rangeStart = (page - 1) * PAGE_SIZE + 1;
+  const rangeEnd = Math.min(page * PAGE_SIZE, total);
 
   async function confirmDelete() {
     if (!pendingDelete) return;
@@ -66,11 +134,8 @@ export function CompletedReportsPanel() {
     try {
       await apiDelete<{ status: string; id: number }>(`/jobs/${pendingDelete.id}`);
       setPendingDelete(null);
-      if (jobs.length === 1 && page > 1) {
-        setPage((p) => Math.max(1, p - 1));
-      } else {
-        await load();
-      }
+      if (jobs.length === 1 && page > 1) setPosition({ term, page: page - 1 });
+      else setRevision(value => value + 1);
     } catch (e: unknown) {
       setDeleteErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -79,157 +144,49 @@ export function CompletedReportsPanel() {
   }
 
   return (
-    <div className="panel-rounded jobs-list-panel">
-      <div className="panel-rounded-head">
-        <h3>완료된 분석 리포트</h3>
-        <span style={{ fontSize: 12, color: "var(--on-surface-variant)", fontWeight: 600 }}>
-          {loading && total === 0 ? "…" : `전체 ${total}건`}
-        </span>
-      </div>
-
-      <div className="jobs-list-toolbar">
-        <JobsSearchField
-          value={search.input}
-          onChange={search.setInput}
-          onKeyDown={search.onKeyDown}
-          onBlur={search.onBlur}
-          placeholder="작업명 또는 ID 검색"
-          ariaLabel="완료 리포트 검색"
-          showClear={Boolean(search.query)}
-          onClear={search.clear}
-        />
-      </div>
-
-      {err ? <div className="msg err jobs-list-panel-err">{err}</div> : null}
-
-      {!err && loading && jobs.length === 0 ? (
-        <div className="jobs-list-panel-empty">불러오는 중…</div>
-      ) : null}
-
-      {!err && !loading && jobs.length === 0 ? (
-        <div className="jobs-list-panel-empty">
-          {search.query ? (
-            <>
-              검색 결과가 없습니다.{" "}
-              <button type="button" className="btn-link" onClick={search.clear}>
-                검색 초기화
-              </button>
-            </>
-          ) : (
-            <>
-              아직 완료된 작업이 없습니다. <Link href="/jobs/new">새 검증</Link>을 등록하고 워커를 실행하면 여기에 분석
-              링크가 쌓입니다.
-            </>
-          )}
+    <section className={`panel-rounded ${styles.panel}`} aria-label="완료된 검증">
+      <div className={styles.toolbar}>
+        <h2 aria-live="polite">{term ? "검색 결과" : "완료된 검증"} <span>{loading ? "…" : `${total.toLocaleString("ko-KR")}건`}</span></h2>
+        <div className={styles.search}>
+          <JobsSearchField value={search.input} onChange={search.setInput} onKeyDown={search.onKeyDown}
+            onBlur={search.onBlur} placeholder="검증 이름 또는 번호 검색" ariaLabel="완료 리포트 검색"
+            showClear={Boolean(search.input)} onClear={search.clear} />
         </div>
-      ) : null}
-
-      {!err && jobs.length > 0 ? (
-        <>
-          <div className="jobs-table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>작업</th>
-                  <th>추천</th>
-                  <th>수행시간</th>
-                  <th>완료 시각</th>
-                  <th className="text-right">리포트</th>
-                </tr>
-              </thead>
-              <tbody>
-                {jobs.map((j) => (
-                  <tr key={j.id}>
-                    <td>
-                      <Link href={`/jobs/${j.id}`} className="job-title-link">
-                        {j.title || `작업 #${j.id}`}
-                      </Link>
-                      <p className="job-sub">ID #{j.id}{isPartial(j) ? " · 부분 완료" : ""}</p>
-                    </td>
-                    <td className="mono-cell">
-                      {j.report_summary?.final_winner ? (
-                        <span style={{ fontWeight: 700, color: "var(--primary)" }}>
-                          {resultLabel(isPartial(j) ? "inconclusive" : j.report_summary.final_winner)}
-                        </span>
-                      ) : (
-                        <span style={{ color: "var(--outline)" }}>—</span>
-                      )}
-                    </td>
-                    <td className="mono-cell" style={{ whiteSpace: "nowrap" }}>
-                      {reportDuration(j)}
-                    </td>
-                    <td className="mono-cell" style={{ color: "var(--on-surface-variant)", whiteSpace: "nowrap" }}>
-                      {j.finished_at ? formatWhen(j.finished_at) : "—"}
-                    </td>
-                    <td className="text-right">
-                      <span className="jobs-row-actions">
-                        <Link href={`/jobs/${j.id}`}>통계 리포트 열기</Link>
-                        <Link href={`/jobs/new?fromJob=${j.id}`} className="jobs-row-action-muted">
-                          복제·수정
-                        </Link>
-                        {isJobDeletable(j.status) ? (
-                          <button
-                            type="button"
-                            className="btn-link btn-link--danger"
-                            onClick={() => {
-                              setDeleteErr(null);
-                              setPendingDelete(j);
-                            }}
-                          >
-                            삭제
-                          </button>
-                        ) : null}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      </div>
+      {err ? (
+        <div className={styles.empty} role="alert">
+          <p>리포트 목록을 불러오지 못했습니다.</p>
+          <button type="button" onClick={() => setRevision(value => value + 1)}>다시 시도</button>
+        </div>
+      ) : loading ? <p className={styles.empty} role="status">리포트 목록을 불러오는 중…</p>
+        : !jobs.length ? (
+          <div className={styles.empty}>
+            {term ? <>검색 결과가 없습니다. <button type="button" className="btn-link" onClick={search.clear}>전체 보기</button></>
+              : <>아직 완료된 검증이 없습니다. <Link href="/jobs/new">새 검증 시작하기</Link></>}
           </div>
-
-          <div className="jobs-pagination" aria-label="완료 리포트 페이지">
-            <p className="jobs-pagination-summary">
-              {total > 0 ? (
-                <>
-                  {rangeStart}–{rangeEnd} / 전체 {total}건
-                  {search.query ? ` · 검색: “${search.query}”` : null}
-                </>
-              ) : (
-                "0건"
-              )}
-            </p>
-            <div className="jobs-pagination-actions">
-              <button
-                type="button"
-                className="btn secondary"
-                disabled={page <= 1 || loading}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-              >
-                이전
-              </button>
-              <span className="jobs-pagination-page">
-                {page} / {totalPages}
-              </span>
-              <button
-                type="button"
-                className="btn secondary"
-                disabled={page >= totalPages || loading}
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              >
-                다음
-              </button>
+        ) : (
+          <>
+            <div className={styles.headings} aria-hidden>
+              <span>검증 이름</span><span>평균 점수 (100점 만점)</span><span>평균 차이</span><span>작업</span>
             </div>
-          </div>
-        </>
-      ) : null}
-
-      <ConfirmDeleteJobDialog
-        job={pendingDelete}
-        loading={deleteLoading}
-        error={deleteErr}
-        onCancel={() => setPendingDelete(null)}
-        onConfirm={() => void confirmDelete()}
-      />
-    </div>
+            <ul className={styles.rows}>
+              {jobs.map(job => <ReportEntry key={job.id} job={job} onDelete={() => {
+                setDeleteErr(null);
+                setPendingDelete(job);
+              }} />)}
+            </ul>
+            <nav className={styles.pagination} aria-label="완료 리포트 페이지">
+              <span>{rangeStart}–{rangeEnd} / {total}건</span>
+              <div>
+                <button type="button" disabled={page <= 1} onClick={() => setPosition({ term, page: page - 1 })}>이전</button>
+                <span aria-live="polite">{page} / {totalPages}</span>
+                <button type="button" disabled={page >= totalPages} onClick={() => setPosition({ term, page: page + 1 })}>다음</button>
+              </div>
+            </nav>
+          </>
+        )}
+      <ConfirmDeleteJobDialog job={pendingDelete} loading={deleteLoading} error={deleteErr}
+        onCancel={() => setPendingDelete(null)} onConfirm={() => void confirmDelete()} />
+    </section>
   );
 }

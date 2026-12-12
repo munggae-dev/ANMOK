@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { isDemoExample, isDemoMode } from "@/lib/demo-mode";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ConfirmDeleteJobDialog } from "@/components/ConfirmDeleteJobDialog";
 import { JobsSearchField } from "@/components/JobsSearchField";
@@ -69,6 +70,10 @@ export function JobsListPanel({
 
   useEffect(() => {
     void load();
+    if (!isDemoMode()) return;
+    const reload = () => void load();
+    window.addEventListener("anmok-demo-change", reload);
+    return () => window.removeEventListener("anmok-demo-change", reload);
   }, [load]);
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -196,7 +201,7 @@ export function JobsListPanel({
                           ) : (
                             <Link href={`/jobs/${j.id}`}>{j.status === "completed" ? "리포트" : "상세"}</Link>
                           )}
-                          {isJobDeletable(j.status) ? (
+                          {isJobDeletable(j.status) && !isDemoExample(j.id) ? (
                             <button
                               type="button"
                               className="btn-link btn-link--danger"

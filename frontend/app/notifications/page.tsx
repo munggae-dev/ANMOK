@@ -1,5 +1,7 @@
 "use client";
 
+import { isDemoMode } from "@/lib/demo-mode";
+
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { BrowserNotificationSettings } from "@/components/BrowserNotificationSettings";
@@ -83,7 +85,7 @@ export default function NotificationsPage() {
           </button>
         </div>
       </div>
-      <BrowserNotificationSettings />
+      {!isDemoMode() && <BrowserNotificationSettings />}
 
       {err && <div className="msg err">{err}</div>}
       {rows.length === 0 && !err && <p style={{ color: "var(--on-surface-variant)" }}>알림이 없습니다.</p>}

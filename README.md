@@ -92,7 +92,7 @@ npm ci
 npm run dev:demo
 ```
 
-`NEXT_PUBLIC_DEMO_MODE=1` 이 켜지며 `/nemotron-mock-api` Route Handler가 샘플 작업·리포트·알림을 제공합니다. 새 작업은 약 5초 후 자동 완료됩니다. 완료 리포트 예시: 작업 **#901**.
+`NEXT_PUBLIC_DEMO_MODE=1` 이 켜지며 `/nemotron-mock-api` Route Handler가 샘플 작업·리포트·알림을 제공합니다. 새 작업은 약 1초 후 완료되며, 입력한 문구와 선택한 지표로 모의 점수를 만듭니다. 예시 작업은 **#901~#903**입니다.
 
 **데모 정적 호스팅 (GitHub Pages 등, Node 불필요)** — 시연·문서용 UI만 올릴 때:
 
@@ -104,6 +104,8 @@ npm run build:demo:static
 # NEXT_PUBLIC_BASE_PATH=/ANMOK npm run build:demo:static
 # 산출물: frontend/out/ → Pages·S3·Cloudflare Pages에 업로드
 ```
+
+정적 데모는 AI 호출이나 API 키 없이 텍스트 두 안을 비교합니다. 현재 탭에서 직접 만든 작업은 새로고침 후에도 유지되며 데모 초기화로 지울 수 있습니다. 점수는 체험용입니다.
 
 로컬 확인: `npx serve frontend/out -l 3456` · 샘플 리포트 **작업 #901**
 
