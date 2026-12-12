@@ -1,4 +1,4 @@
-Nemotron-AB
+ANMOK
 Copyright 2026 renew-dev and Nemotron-AB Contributors
 
 This product is licensed under the Apache License, Version 2.0.
@@ -55,4 +55,4 @@ For CC-BY-4.0 persona data, suggested attribution text:
 
   "Contains synthetic personas derived from NVIDIA Nemotron-Personas-Korea
    (CC-BY-4.0), filtered to ages 19–59 and embedded with BAAI/bge-m3 for
-   retrieval. Built by the Nemotron-AB project."
+   retrieval. Built by the ANMOK project."

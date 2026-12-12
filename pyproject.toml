@@ -3,14 +3,14 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "nemotron-ab"
+name = "anmok"
 version = "0.1.0"
 description = "Nemotron-Personas-Korea based short-text & image A/B evaluation toolkit (FastAPI + Next.js + SQLite + worker)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-authors = [{ name = "Nemotron-AB Maintainers" }]
+authors = [{ name = "ANMOK Maintainers" }]
 keywords = ["nemotron", "personas", "korean", "ab-testing", "llm", "ollama", "chroma", "evaluation"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -53,9 +53,9 @@ postgres = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/munggae-dev/nemotron-ab"
-Documentation = "https://github.com/munggae-dev/nemotron-ab/tree/main/docs"
-Issues = "https://github.com/munggae-dev/nemotron-ab/issues"
+Homepage = "https://github.com/munggae-dev/ANMOK"
+Documentation = "https://github.com/munggae-dev/ANMOK/tree/master/docs"
+Issues = "https://github.com/munggae-dev/ANMOK/issues"
 
 [tool.setuptools]
 packages = ["nemotron_ab", "nemotron_ab.services", "backend"]

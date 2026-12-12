@@ -22,7 +22,7 @@ async def lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    application = FastAPI(title="Nemotron Marketing API", version="0.1.0", lifespan=lifespan)
+    application = FastAPI(title="ANMOK API", version="0.1.0", lifespan=lifespan)
     origins = os.environ.get(
         "CORS_ORIGINS",
         "http://localhost:3000,http://127.0.0.1:3000",

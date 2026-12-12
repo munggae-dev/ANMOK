@@ -17,8 +17,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Nemotron-AB — 단문·이미지 A/B 평가",
-  description: "Nemotron 페르소나 기반 단문·이미지 A/B 평가",
+  applicationName: "ANMOK",
+  title: "ANMOK · AI 페르소나 A/B 테스트",
+  description: "ANMOK으로 두 문구나 이미지를 비교하고 AI 페르소나의 반응을 살펴보세요.",
 };
 
 const themeInitScript = `(function(){try{var t=localStorage.getItem("nemotron-theme");var d=t==="dark"||(t!=="light"&&window.matchMedia("(prefers-color-scheme: dark)").matches);if(d)document.documentElement.setAttribute("data-theme","dark");}catch(e){}})();`;

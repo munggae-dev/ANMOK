@@ -1,6 +1,6 @@
 # 데이터베이스 (RDB)
 
-Nemotron-AB 의 RDB 계층은 **SQLite** 와 **PostgreSQL** 을 *동일 코드 경로* 로
+ANMOK의 RDB 계층은 **SQLite** 와 **PostgreSQL** 을 *동일 코드 경로* 로
 지원합니다. 핵심은 두 가지입니다.
 
 1. `nemotron_ab/db_engine.py` 의 `DBConnection` — `sqlite3.Connection` 호환
