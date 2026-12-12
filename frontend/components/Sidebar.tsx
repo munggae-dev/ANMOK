@@ -1,5 +1,7 @@
 "use client";
 
+import type { CSSProperties } from "react";
+
 import Link from "next/link";
 import { Brand } from "./Brand";
 import { usePathname } from "next/navigation";
@@ -25,15 +27,21 @@ export function Sidebar({ collapsed, onToggle, theme, onToggleTheme }: SidebarPr
   const themeLabel = isDark ? "라이트 모드" : "다크 모드";
   const themeIcon = isDark ? "light_mode" : "dark_mode";
   const pathname = usePathname();
+  const selectedIndex = items.findIndex(({ href }) =>
+    pathname === href ||
+    (href === "/jobs" && /^\/jobs\/\d+$/.test(pathname)) ||
+    ((href === "/reports" || href === "/notifications") && pathname.startsWith(href + "/"))
+  );
 
   return (
-    <aside className={`sidebar${collapsed ? " sidebar--collapsed" : ""}`} aria-expanded={!collapsed}>
+    <aside className={`sidebar${collapsed ? " sidebar--collapsed" : ""}`}>
       <div className="sidebar-head">
         <Brand compact={collapsed} />
         <button
           type="button"
           className="sidebar-toggle"
           onClick={onToggle}
+          aria-expanded={!collapsed}
           aria-label={collapsed ? "사이드바 펼치기" : "사이드바 접기"}
         >
           <span className="material-symbols-outlined" aria-hidden>
@@ -41,18 +49,20 @@ export function Sidebar({ collapsed, onToggle, theme, onToggleTheme }: SidebarPr
           </span>
         </button>
       </div>
-      <nav className="sidebar-nav" aria-label="주 메뉴">
-        {items.map(({ href, label, icon }) => {
-          let active = false;
-          if (href === "/") active = pathname === "/";
-          else if (href === "/jobs/new") active = pathname === "/jobs/new";
-          else if (href === "/jobs")
-            active = pathname === "/jobs" || /^\/jobs\/\d+$/.test(pathname);
-          else active = pathname === href || pathname.startsWith(href + "/");
+      <nav
+        className="sidebar-nav"
+        aria-label="주 메뉴"
+        style={{ "--selected-index": selectedIndex } as CSSProperties}
+      >
+        {selectedIndex >= 0 && <span className="sidebar-selection" aria-hidden="true" />}
+        {items.map(({ href, label, icon }, index) => {
+          const active = index === selectedIndex;
           return (
             <Link
               key={href}
               href={href}
+              aria-current={active ? "page" : undefined}
+              aria-label={label}
               className={`sidebar-link${active ? " active" : ""}`}
               title={collapsed ? label : undefined}
             >
@@ -60,6 +70,7 @@ export function Sidebar({ collapsed, onToggle, theme, onToggleTheme }: SidebarPr
                 {icon}
               </span>
               <span className="sidebar-link-label">{label}</span>
+              <span className="mobile-nav-label">{href === "/reports" ? "보고서" : label}</span>
             </Link>
           );
         })}

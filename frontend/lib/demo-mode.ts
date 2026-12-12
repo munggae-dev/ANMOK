@@ -12,3 +12,7 @@ export function isStaticDemo(): boolean {
 export function isInlineMockApi(): boolean {
   return isDemoMode() && isStaticDemo();
 }
+
+export function isDemoExample(id: number) {
+  return isDemoMode() && id >= 901 && id <= 903;
+}

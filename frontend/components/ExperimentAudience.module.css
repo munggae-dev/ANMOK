@@ -1,0 +1,265 @@
+.audience {
+  container-type: inline-size;
+  display: grid;
+  min-width: 0;
+  gap: 18px;
+  color: var(--on-surface);
+  --line: var(--glass-rule, var(--outline-variant));
+  --fill: var(--glass-input, var(--surface-container-lowest));
+}
+
+.audience label,
+.extra summary {
+  display: block;
+  color: var(--on-surface);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 1.4;
+  text-transform: none;
+  margin: 0 0 7px;
+}
+
+.audience :is(input, select) {
+  min-width: 0;
+  min-height: 42px;
+  text-overflow: ellipsis;
+}
+
+.range {
+  margin-left: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--on-surface-variant);
+}
+
+.audience :is(input, select, button, summary):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.fields {
+  display: grid;
+  gap: 18px;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
+  border: none;
+}
+
+.grid,
+.extraGrid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(255px, 1.5fr) minmax(158px, 1fr) minmax(100px, .7fr);
+}
+
+.extraGrid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  margin-top: 10px;
+}
+
+.audience > *,
+.fields > *,
+.grid > *,
+.extraGrid > * {
+  min-width: 0;
+}
+
+.controls,
+.age {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.age {
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.age .controls:first-child {
+  flex: 0 1 210px;
+}
+
+.age .controls:last-child {
+  flex: 1 1 256px;
+}
+
+.controls button {
+  flex: 1;
+  white-space: nowrap;
+  color: var(--on-surface-variant);
+  font-size: 14px;
+  font-weight: 500;
+  min-height: 42px;
+  padding: 8px 4px;
+  letter-spacing: 0;
+  border: 1px solid var(--line);
+  background: var(--fill);
+}
+
+.controls button:is([aria-pressed="true"], :hover:not(:disabled)) {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 8%, var(--fill));
+  font-weight: 650;
+}
+
+.number {
+  display: flex;
+  align-items: center;
+  position: relative;
+  width: 88px;
+}
+
+.age .number {
+  flex: 1;
+  min-width: 0;
+}
+
+.age .number + .number {
+  margin-left: 18px;
+}
+
+.age .number + .number::before {
+  position: absolute;
+  content: "~";
+  left: -18px;
+  color: var(--on-surface-variant);
+}
+
+.number span {
+  position: absolute;
+  right: 10px;
+  color: var(--on-surface-variant);
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.number input[type="number"] {
+  padding-inline: 8px 26px;
+  text-align: center;
+  appearance: textfield;
+  font-variant-numeric: tabular-nums;
+}
+
+.number input::-webkit-inner-spin-button,
+.number input::-webkit-outer-spin-button {
+  margin: 0;
+  appearance: none;
+}
+
+.number input[aria-invalid="true"] {
+  border-color: var(--error);
+}
+
+.extra {
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+
+.extra summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  margin: 0;
+  cursor: pointer;
+  list-style: none;
+}
+
+.extra summary::-webkit-details-marker {
+  display: none;
+}
+
+.extra summary span {
+  color: var(--primary);
+  font-size: 13px;
+}
+
+.extra summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin: 0 6px 3px auto;
+  border: solid var(--on-surface-variant);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.extra[open] summary::after {
+  transform: rotate(225deg);
+  margin-block: 3px 0;
+}
+
+.reset {
+  color: var(--primary);
+  background: none;
+  font-size: 13px;
+  padding: 12px 0 5px;
+  letter-spacing: 0;
+}
+
+.population,
+.hint,
+.error {
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 6px 0 0;
+  color: var(--on-surface-variant);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.population {
+  margin-top: -10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.population strong {
+  color: var(--primary);
+}
+
+.error {
+  color: var(--error);
+}
+
+@container (max-width: 565px) {
+  .grid {
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  }
+
+  .grid > :first-child,
+  .grid > :last-child:nth-child(2) {
+    grid-column: 1 / -1;
+  }
+
+  .age .controls:first-child {
+    flex: 1 1 100%;
+  }
+}
+
+@container (max-width: 340px) {
+  .grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  .audience :is(input, select) {
+    font-size: 16px;
+    min-height: 44px;
+  }
+
+  .controls button {
+    min-height: 44px;
+  }
+}
+
+@media (forced-colors: active) {
+  .controls button[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+  }
+}

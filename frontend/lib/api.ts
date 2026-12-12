@@ -9,10 +9,10 @@ export async function apiGet<T>(path: string): Promise<T> {
   return r.json() as Promise<T>;
 }
 
-export async function apiPost<T>(path: string, body: unknown): Promise<T> {
+export async function apiPost<T>(path: string, body: unknown, headers?: Record<string, string>): Promise<T> {
   const r = await apiFetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
   if (!r.ok) {
@@ -107,6 +107,12 @@ export type TokenUsage = {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+  http_attempted?: number;
+  http_succeeded?: number;
+  http_failed?: number;
+  http_unsent?: number;
+  http_unknown?: number;
+  http_pending?: number;
   task_count?: number;
   llm_call_count?: number;
   eval_call_count?: number;
@@ -116,15 +122,17 @@ export type TokenUsage = {
 };
 
 export type ReportSummary = {
+  partial?: boolean;
+  decision_reason?: string;
   final_winner?: string;
   overall?: {
     count?: number;
-    win_rate?: { A: number; B: number };
+    win_rate?: { A: number; B: number; tie?: number };
     avg_score?: { A: number; B: number };
     avg_confidence?: number;
   };
   key_reasons?: string[];
-  runtime?: { elapsed_sec?: number };
+  runtime?: { elapsed_sec?: number; total_sec?: number };
   tokens?: TokenUsage;
   funnel?: {
     persona_filter?: Record<string, unknown>;

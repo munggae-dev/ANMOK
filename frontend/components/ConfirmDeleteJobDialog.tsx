@@ -1,5 +1,7 @@
 "use client";
 
+import { createPortal } from "react-dom";
+
 type ConfirmDeleteJobDialogProps = {
   job: { id: number; title?: string | null } | null;
   loading: boolean;
@@ -19,7 +21,7 @@ export function ConfirmDeleteJobDialog({
 
   const label = job.title || `작업 #${job.id}`;
 
-  return (
+  return createPortal(
     <div
       className="confirm-modal-backdrop"
       role="dialog"
@@ -48,6 +50,7 @@ export function ConfirmDeleteJobDialog({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

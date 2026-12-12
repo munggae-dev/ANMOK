@@ -1,3 +1,5 @@
+import type { JobRow } from "./api";
+
 const JOB_DELETABLE_STATUSES = new Set(["failed", "completed"]);
 
 export function isJobDeletable(status: string): boolean {
@@ -21,9 +23,28 @@ export function formatReportDuration(sec?: number): string {
   return `${m}분 ${s}초`;
 }
 
+function serverTime(iso: string) {
+  const value = iso.replace(" ", "T");
+  return new Date(/(Z|[+-]\d\d:\d\d)$/i.test(value) ? value : value + "Z");
+}
+
+export function isPartial(job: JobRow) {
+  return job.status === "completed" && (
+    Boolean(job.report_summary?.partial) || Number(job.report_summary?.funnel?.flow?.failed_personas) > 0
+  );
+}
+
+export function reportDuration(job: JobRow) {
+  const total = job.report_summary?.runtime?.total_sec;
+  if (typeof total === "number") return formatReportDuration(total);
+  if (!job.finished_at) return "—";
+  const elapsed = serverTime(job.finished_at).getTime() - serverTime(job.created_at).getTime();
+  return elapsed === 0 ? "1초 미만" : formatReportDuration(elapsed / 1000);
+}
+
 export function formatWhen(iso: string): string {
   try {
-    const d = new Date(iso.replace(" ", "T"));
+    const d = serverTime(iso);
     if (Number.isNaN(d.getTime())) return iso;
     return d.toLocaleString("ko-KR", { dateStyle: "medium", timeStyle: "short" });
   } catch {

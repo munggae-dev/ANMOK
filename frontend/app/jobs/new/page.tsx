@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import type { KoreaRegions, MetaPersonaFilters, PersonaPopulationEstimate } from "@/lib/api";
 import {
   apiGet,
@@ -9,216 +10,74 @@ import {
   apiUploadJobAsset,
   type JobRow,
 } from "@/lib/api";
+import { ExperimentGoal } from "@/components/ExperimentGoal";
+import { DEFAULT_WEIGHTS, METRICS, goalOf, weightTotal, weightsFromPayload } from "@/lib/experiment";
+import { isDemoMode } from "@/lib/demo-mode";
 import { jobVariantImageUrl } from "@/lib/job-images";
 
-const DRAFT_STORAGE_KEY = "nemotron-new-job-draft-v9";
+import {
+  audienceLabel, automaticTitle, charCount, cohortSettings, composeVariantText, defaultForm, defaultVariant,
+  effectiveRetrievalCandidateCount, errorMessage, imagePayloadFromVariant, isBlobUrl, isRetrievalBelowMaxPersonas,
+  payloadImageRef, readDraft, resolveVariantPreviewSrc, revealInput, variantFieldsFromPayloadImage,
+  type FormState, type VariantFields, type VariantSide,
+} from "@/lib/new-job-form";
+import { ExperimentAudience } from "@/components/ExperimentAudience";
+import { AdvancedJobOptions } from "@/components/AdvancedJobOptions";
+import { Icon, InputTools, VariantEditor } from "./InputTools";
+import styles from "./new-job.module.css";
 
-type VariantFields = {
-  text: string;
-  image_url: string;
-  /** POST /jobs/assets 응답 staging 참조 */
-  image_asset_ref: string | null;
+const DEMO = isDemoMode();
+const DRAFT_STORAGE_KEY = DEMO ? "anmok-demo-draft-v1" : "nemotron-new-job-draft-v9";
+const SESSION_KEY = DEMO ? "anmok-demo-session-v1" : "nemotron-new-job-session-v1";
+const initialForm: FormState = DEMO
+  ? { ...defaultForm, evaluator: "mock", llm_base_url: "", llm_model: "" }
+  : defaultForm;
+
+function draftStorage() {
+  return DEMO ? window.sessionStorage : window.localStorage;
+}
+
+// Demo jobs and drafts cannot carry over provider settings or attachments.
+function demoForm(input: FormState): FormState {
+  return {
+    ...initialForm,
+    title: input.title,
+    context: input.context,
+    variant_a: { ...defaultVariant(), text: input.variant_a.text },
+    variant_b: { ...defaultVariant(), text: input.variant_b.text },
+    primary_metric: goalOf(input.primary_metric),
+    metric_weights: input.metric_weights,
+    sampling_mode: input.sampling_mode === "proportional" ? "proportional" : "balanced",
+    max_personas: input.max_personas,
+    cohort_job_id: input.cohort_job_id,
+    seed: input.seed,
+    persona_filter: {
+      ...defaultForm.persona_filter,
+      age_min: input.persona_filter.age_min,
+      age_max: input.persona_filter.age_max,
+    },
+  };
+}
+
+const models: Record<string, string> = {
+  laya: "LAYA", openai_decisions: "OpenAI Decisions", openai: "OpenAI 호환", ollama: "Ollama", mock: "모의 평가",
 };
-
-function composeVariantText(v: VariantFields): string {
-  return v.text.trim();
-}
-
-function imagePayloadFromVariant(v: VariantFields): { type: string; value: string } | undefined {
-  const ref = v.image_asset_ref?.trim();
-  if (ref) return { type: "asset_ref", value: ref };
-  const url = v.image_url.trim();
-  if (url) return { type: "url", value: url };
-  return undefined;
-}
-
-type VariantSide = "a" | "b";
-
-function isBlobUrl(url: string): boolean {
-  return url.startsWith("blob:");
-}
-
-function isPreviewableHttpUrl(url: string): boolean {
-  return /^https?:\/\//i.test(url.trim());
-}
-
-function resolveVariantPreviewSrc(
-  side: VariantSide,
-  variant: VariantFields,
-  blobPreview: string | null,
-  jobPreviewUrl: string | null,
-): string | null {
-  if (blobPreview) return blobPreview;
-  if (jobPreviewUrl) return jobPreviewUrl;
-  const url = variant.image_url.trim();
-  if (url && isPreviewableHttpUrl(url)) return url;
-  return null;
-}
-
-function payloadImageRef(ref: Record<string, unknown> | null): { type: string; value: string } | null {
-  if (!ref) return null;
-  const type = String(ref.type ?? "").trim();
-  const value = String(ref.value ?? "").trim();
-  if (!type || !value) return null;
-  return { type, value };
-}
-
-function variantFieldsFromPayloadImage(ref: Record<string, unknown> | null): Partial<VariantFields> {
-  const parsed = payloadImageRef(ref);
-  if (!parsed) return {};
-  if (parsed.type === "url") return { image_url: parsed.value, image_asset_ref: null };
-  if (parsed.type === "asset_ref") return { image_asset_ref: parsed.value, image_url: "" };
-  if (parsed.type === "path") return { image_asset_ref: null, image_url: "" };
-  return {};
-}
-
-function jobImagePreviewUrl(jobId: number, variant: VariantSide): string {
-  return jobVariantImageUrl(jobId, variant);
-}
-
-/** 나이 필터와 겹치는 연령 버킷 수 (20·30·40·50대). */
-function activeAgeBucketCount(ageMin: number, ageMax: number): number {
-  const buckets: [number, number][] = [
-    [19, 29],
-    [30, 39],
-    [40, 49],
-    [50, 59],
-  ];
-  let n = 0;
-  for (const [lo, hi] of buckets) {
-    if (Math.max(lo, ageMin) <= Math.min(hi, ageMax)) n += 1;
-  }
-  return n;
-}
-
-/** 버킷별 rk × 활성 버킷 수, 최종 인원은 최대 페르소나로 캡 (서버 라운드로빈과 동일 개념). */
-function effectiveRetrievalCandidateCount(
-  maxPersonas: number,
-  retrievalKPerBucket: number,
-  ageMin: number,
-  ageMax: number,
-): number {
-  const rk = Math.max(20, Math.min(500, Number(retrievalKPerBucket) || 80));
-  const mp = Math.max(8, Number(maxPersonas) || 24);
-  const buckets = activeAgeBucketCount(ageMin, ageMax);
-  return Math.min(mp, Math.max(1, buckets) * rk);
-}
-
-function isRetrievalBelowMaxPersonas(
-  maxPersonas: number,
-  retrievalKPerBucket: number,
-  ageMin: number,
-  ageMax: number,
-): boolean {
-  const mp = Math.max(8, Number(maxPersonas) || 24);
-  if (!Number.isFinite(Number(retrievalKPerBucket)) || !Number.isFinite(mp)) return false;
-  return (
-    effectiveRetrievalCandidateCount(maxPersonas, retrievalKPerBucket, ageMin, ageMax) < mp
-  );
-}
-
-function VariantImagePreview({
-  src,
-  alt,
-  busy,
-  attached,
-}: {
-  src: string | null;
-  alt: string;
-  busy?: boolean;
-  attached?: boolean;
-}) {
-  const [broken, setBroken] = useState(false);
-  useEffect(() => {
-    setBroken(false);
-  }, [src]);
-  if (!src && !busy) return null;
-  return (
-    <figure className="variant-image-preview-wrap" aria-label={alt}>
-      {busy ? <p className="muted small variant-image-preview-status">업로드 중…</p> : null}
-      {src && !broken ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img
-          className="job-variant-thumb variant-image-preview"
-          src={src}
-          alt={alt}
-          onError={() => setBroken(true)}
-        />
-      ) : null}
-      {src && broken ? <p className="muted small variant-image-preview-status">미리보기를 불러오지 못했습니다.</p> : null}
-      {attached ? (
-        <figcaption className="variant-image-preview-caption muted small">
-          <span className="material-symbols-outlined" style={{ fontSize: "1rem", verticalAlign: "middle" }}>
-            cloud_upload
-          </span>{" "}
-          이미지 파일이 첨부되었습니다.
-        </figcaption>
-      ) : null}
-    </figure>
-  );
-}
-
-const defaultVariant = (): VariantFields => ({
-  text: "",
-  image_url: "",
-  image_asset_ref: null,
-});
-
-const defaultForm = {
-  title: "신규 A/B 평가",
-  variant_a: defaultVariant(),
-  variant_b: defaultVariant(),
-  context: "",
-  profile: "small",
-  evaluator: "openai",
-  llm_base_url: "http://localhost:11434/v1",
-  llm_model: "gemma4:e2b-it-q4_K_M",
-  response_format_json: false,
-  prompt_profile: "full" as "full" | "compact",
-  max_persona_chars: 1500,
-  max_context_chars: 4000,
-  max_personas: 24,
-  retrieval_k_per_bucket: 80,
-  eval_concurrency: 2,
-  seed: 42,
-  max_reason_chars: 80,
-  use_llm_task_queue: true,
-  persona_filter: {
-    sex: "all" as "all" | "남자" | "여자",
-    age_min: 20,
-    age_max: 50,
-    province: "",
-    district: "",
-    marital_status: "",
-    education_level: "",
-    family_type: "",
-    housing_type: "",
-    military_status: "",
-    occupation_contains: "",
-  },
-};
-
-type FormState = typeof defaultForm;
-
-function tryParseDraft(raw: string | null): Partial<FormState> | null {
-  if (!raw) return null;
-  try {
-    const o = JSON.parse(raw) as Record<string, unknown>;
-    if (!o || typeof o !== "object") return null;
-    return o as Partial<FormState>;
-  } catch {
-    return null;
-  }
-}
 
 export default function NewJobPage() {
+  const router = useRouter();
   const [regions, setRegions] = useState<KoreaRegions | null>(null);
   const [personaMeta, setPersonaMeta] = useState<MetaPersonaFilters | null>(null);
-  const [form, setForm] = useState<FormState>(defaultForm);
+  const [form, setForm] = useState<FormState>(initialForm);
+  const [decisionsKey, setDecisionsKey] = useState("");
+  const decisions = !DEMO && form.evaluator === "openai_decisions";
   const [draftLoaded, setDraftLoaded] = useState(false);
+  const [invalid, setInvalid] = useState<string | null>(null);
+  const [replacement, setReplacement] = useState<Pick<FormState, "context" | "variant_a" | "variant_b"> | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [navigating, startNavigation] = useTransition();
+  const [editorVersion, setEditorVersion] = useState(0);
   const [uploadBusy, setUploadBusy] = useState<"a" | "b" | null>(null);
   const [imagePreviews, setImagePreviews] = useState<{ a: string | null; b: string | null }>({ a: null, b: null });
   const [jobImagePreviews, setJobImagePreviews] = useState<{ a: string | null; b: string | null }>({ a: null, b: null });
@@ -256,78 +115,107 @@ export default function NewJobPage() {
   const [populationCapped, setPopulationCapped] = useState(false);
   const [prefillDone, setPrefillDone] = useState(false);
   const [fromJobId, setFromJobId] = useState<number | null>(null);
-  const estimateFilter = useMemo(
-    () => ({
-      sex: form.persona_filter.sex,
-      age_min: form.persona_filter.age_min,
-      age_max: form.persona_filter.age_max,
-      province: "",
-      district: "",
-      marital_status: "",
-      education_level: "",
-      family_type: "",
-      housing_type: "",
-      military_status: "",
-      occupation_contains: "",
-    }),
-    [form.persona_filter.sex, form.persona_filter.age_min, form.persona_filter.age_max],
-  );
+  const [sources, setSources] = useState<JobRow[]>([]);
+  const [sourceError, setSourceError] = useState(false);
+  const fixed = form.cohort_job_id != null;
+  const weighted = form.primary_metric === "weighted";
+  const customWeights = weighted && METRICS.some(key => form.metric_weights[key] !== DEFAULT_WEIGHTS[key]);
+  const hasImages = !!(imagePayloadFromVariant(form.variant_a) || imagePayloadFromVariant(form.variant_b));
+  const needsQueue = fixed || form.sampling_mode === "proportional" || !weighted || customWeights
+    || hasImages || form.evaluator === "openai" || form.evaluator === "laya" || decisions;
+  const imageMismatch = hasImages && (form.evaluator === "laya" || decisions);
+  const combined = charCount(form.variant_a.text) + charCount(form.variant_b.text) + charCount(form.context);
+  const sameText = !hasImages && !!form.variant_a.text.trim() && form.variant_a.text.trim() === form.variant_b.text.trim();
+  const [showAudience, setShowAudience] = useState(false);
+  const cloneLoading = !!fromJobId && !prefillDone;
+  const submissionLock = useRef(false);
+  const busy = !!uploadBusy || cloneLoading || loading || navigating;
+  const autoTitle = automaticTitle(form);
+  const estimateFilter = useMemo(() => ({
+    ...form.persona_filter,
+    province: form.persona_filter.province === "전체" ? "" : form.persona_filter.province,
+    district: form.persona_filter.district === "전체" ? "" : form.persona_filter.district,
+  }), [form.persona_filter]);
 
   useEffect(() => {
+    let cancelled = false;
+    apiGet<JobRow[]>("/jobs?status=completed&limit=100")
+      .then(jobs => { if (!cancelled) setSources(jobs.filter(job => cohortSettings(job))); })
+      .catch(() => { if (!cancelled) setSourceError(true); });
+    return () => { cancelled = true; };
+  }, []);
+
+  function selectCohort(id: number) {
+    if (!id) {
+      setForm(prev => ({ ...prev, cohort_job_id: null, max_personas: Math.max(8, prev.max_personas) }));
+      return;
+    }
+    const job = sources.find(item => item.id === id);
+    const settings = job && cohortSettings(job);
+    if (settings) setForm(prev => DEMO ? demoForm({ ...prev, ...settings }) : { ...prev, ...settings });
+  }
+
+  useEffect(() => {
+    if (DEMO) return;
     apiGet<KoreaRegions>("/meta/regions")
       .then(setRegions)
-      .catch((e: Error) => setErr(e.message));
+      .catch(() => setRegions(null));
   }, []);
 
   useEffect(() => {
+    if (DEMO) return;
     apiGet<MetaPersonaFilters>("/meta/persona-filters")
       .then(setPersonaMeta)
       .catch(() => setPersonaMeta(null));
   }, []);
 
   useEffect(() => {
+    const { age_min: lo, age_max: hi } = estimateFilter;
+    if (DEMO || !showAudience || fixed || !Number.isInteger(lo) || !Number.isInteger(hi) || lo < 19 || hi > 59 || lo > hi) return;
+    let cancelled = false;
+    setPopulationLoading(true);
+    setPopulationErr(null);
     const timer = setTimeout(async () => {
-      setPopulationLoading(true);
-      setPopulationErr(null);
       try {
         const res = await apiPost<PersonaPopulationEstimate>("/meta/persona-population-estimate", estimateFilter);
+        if (cancelled) return;
         setPopulationEstimate(res.count);
         setPopulationCapped(Boolean(res.capped));
       } catch (e: unknown) {
+        if (cancelled) return;
         setPopulationEstimate(null);
         setPopulationCapped(false);
         setPopulationErr(e instanceof Error ? e.message : String(e));
       } finally {
-        setPopulationLoading(false);
+        if (!cancelled) setPopulationLoading(false);
       }
     }, 300);
-    return () => clearTimeout(timer);
-  }, [estimateFilter]);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [estimateFilter, fixed, showAudience]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const partial = tryParseDraft(localStorage.getItem(DRAFT_STORAGE_KEY));
-    if (partial) {
-      setForm((prev) => ({
-        ...prev,
-        ...partial,
-        variant_a: partial.variant_a ?? prev.variant_a,
-        variant_b: partial.variant_b ?? prev.variant_b,
-        persona_filter: partial.persona_filter
-          ? { ...defaultForm.persona_filter, ...partial.persona_filter }
-          : prev.persona_filter,
-      }));
+    const id = Number(new URLSearchParams(window.location.search).get("fromJob"));
+    if (Number.isSafeInteger(id) && id > 0) {
+      setFromJobId(id);
+    } else {
+      try {
+        const draft = readDraft(sessionStorage.getItem(SESSION_KEY)) ?? readDraft(draftStorage().getItem(DRAFT_STORAGE_KEY));
+        if (draft) {
+          setForm(DEMO ? demoForm(draft) : draft);
+          setOk("작성하던 내용을 불러왔습니다.");
+        }
+      } catch { /* Storage may be blocked by the browser. */ }
     }
     setDraftLoaded(true);
   }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const sp = new URLSearchParams(window.location.search);
-    const raw = sp.get("fromJob");
-    const id = raw ? Number(raw) : NaN;
-    if (Number.isFinite(id) && id > 0) setFromJobId(id);
-  }, []);
+    if (!draftLoaded || fromJobId || form === initialForm || loading || navigating) return;
+    const timer = setTimeout(() => {
+      try { sessionStorage.setItem(SESSION_KEY, JSON.stringify(form)); } catch { /* optional per-tab draft */ }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [draftLoaded, fromJobId, form, loading, navigating]);
 
   useEffect(() => {
     if (!fromJobId || prefillDone) return;
@@ -344,14 +232,14 @@ export default function NewJobPage() {
         const payloadRaw = typeof j.payload_json === "string" ? JSON.parse(j.payload_json) : null;
         const payload = payloadRaw && typeof payloadRaw === "object" ? (payloadRaw as Record<string, unknown>) : null;
         if (!payload) {
-          setErr("이전 작업 payload를 읽지 못했습니다.");
+          setErr("기존 작업을 불러올 수 없습니다. 새로 입력해 주세요.");
           setPrefillDone(true);
           return;
         }
         const pfRaw = payload.persona_filter;
         const personaFilter = pfRaw && typeof pfRaw === "object" ? (pfRaw as Record<string, unknown>) : {};
-        const imageA = payload.image_a && typeof payload.image_a === "object" ? (payload.image_a as Record<string, unknown>) : null;
-        const imageB = payload.image_b && typeof payload.image_b === "object" ? (payload.image_b as Record<string, unknown>) : null;
+        const imageA = !DEMO && payload.image_a && typeof payload.image_a === "object" ? (payload.image_a as Record<string, unknown>) : null;
+        const imageB = !DEMO && payload.image_b && typeof payload.image_b === "object" ? (payload.image_b as Record<string, unknown>) : null;
         const parsedA = payloadImageRef(imageA);
         const parsedB = payloadImageRef(imageB);
         if (!cancelled) {
@@ -370,7 +258,7 @@ export default function NewJobPage() {
         const inheritedContext = String(
           payload.context ?? (legacyContextParts.length ? legacyContextParts.join(" / ") : ""),
         );
-        setForm({
+        const restored: FormState = {
           ...defaultForm,
           title: `${String(payload.title ?? j.title ?? "복제 작업")} (복제)`,
           variant_a: {
@@ -385,6 +273,9 @@ export default function NewJobPage() {
           },
           context: inheritedContext,
           profile: String(payload.profile ?? defaultForm.profile),
+          primary_metric: goalOf(payload.primary_metric),
+          metric_weights: weightsFromPayload(payload.metric_weights),
+          sampling_mode: payload.sampling_mode === "proportional" ? "proportional" : "balanced",
           evaluator: String(payload.evaluator ?? defaultForm.evaluator),
           llm_base_url: String(
             payload.llm_base_url ??
@@ -426,7 +317,9 @@ export default function NewJobPage() {
             military_status: String(personaFilter.military_status ?? ""),
             occupation_contains: String(personaFilter.occupation_contains ?? ""),
           },
-        });
+          ...cohortSettings(j),
+        };
+        setForm(DEMO ? demoForm(restored) : restored);
         setOk(`작업 #${id} 설정을 불러왔습니다. 수정 후 다시 실행하세요.`);
 
         const importSide = async (side: VariantSide, parsed: { type: string; value: string } | null) => {
@@ -444,7 +337,7 @@ export default function NewJobPage() {
             if (!cancelled) {
               setErr(
                 ex instanceof Error
-                  ? `안 ${side.toUpperCase()} 이미지 재업로드 실패: ${ex.message}`
+                  ? `${side.toUpperCase()}안 이미지를 다시 첨부해 주세요. ${errorMessage(ex)}`
                   : String(ex),
               );
             }
@@ -456,7 +349,7 @@ export default function NewJobPage() {
         if (parsedA && parsedA.type !== "url") await importSide("a", parsedA);
         if (!cancelled && parsedB && parsedB.type !== "url") await importSide("b", parsedB);
       } catch (e: unknown) {
-        if (!cancelled) setErr(e instanceof Error ? e.message : String(e));
+        if (!cancelled) setErr(errorMessage(e));
       } finally {
         if (!cancelled) setPrefillDone(true);
       }
@@ -466,42 +359,96 @@ export default function NewJobPage() {
     };
   }, [fromJobId, prefillDone]);
 
-  const provinces = useMemo(() => (regions ? Object.keys(regions) : ["전체"]), [regions]);
-  const provinceKey = form.persona_filter.province || "전체";
-  const districtOptions = useMemo(() => {
-    if (!regions) return ["전체"];
-    return regions[provinceKey] || ["전체"];
-  }, [regions, provinceKey]);
   function saveDraft() {
     if (typeof window === "undefined") return;
     try {
-      localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(form));
-      setOk("임시 저장했습니다. 브라우저에 초안이 보관됩니다.");
+      draftStorage().setItem(DRAFT_STORAGE_KEY, JSON.stringify(form));
+      sessionStorage.removeItem(SESSION_KEY);
+      setOk(DEMO ? "초안을 이 탭에 저장했습니다." : "임시 저장했습니다. 브라우저에 초안이 보관됩니다.");
       setErr(null);
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : "임시 저장에 실패했습니다.");
     }
   }
 
-  async function onSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  function validationError(id: string, message: string) {
+    setInvalid(id);
+    setErr(message);
+    revealInput(id);
+  }
+
+  function clearMessages() {
+    setInvalid(null);
     setErr(null);
     setOk(null);
+  }
+
+  function reset() {
+    if (!window.confirm(DEMO ? "작성 중인 내용과 이 탭의 데모 초안을 지울까요?" : "작성 중인 내용과 이 브라우저에 임시 저장한 초안을 지울까요?")) return;
+    try {
+      draftStorage().removeItem(DRAFT_STORAGE_KEY);
+      sessionStorage.removeItem(SESSION_KEY);
+    } catch { /* Form reset still works without storage. */ }
+    clearMessages();
+    setDecisionsKey("");
+    setReplacement(null);
+    clearImagePreview("a");
+    clearImagePreview("b");
+    setJobImagePreviews({ a: null, b: null });
+    setEditorVersion(version => version + 1);
+    setForm(initialForm);
+    setFromJobId(null);
+    setPrefillDone(false);
+    if (fromJobId) window.history.replaceState(null, "", window.location.pathname);
+    document.querySelectorAll<HTMLDetailsElement>("#new-job details").forEach(el => { el.open = false; });
+    revealInput("va-text");
+  }
+
+  function chooseModel(evaluator: string) {
+    clearMessages();
+    setDecisionsKey("");
+    setForm(prev => ({
+      ...prev, evaluator,
+      eval_concurrency: evaluator === "openai_decisions" ? 48 : decisions ? 2 : prev.eval_concurrency,
+      use_llm_task_queue: ["laya", "openai_decisions", "openai"].includes(evaluator) || prev.use_llm_task_queue,
+    }));
+  }
+
+  async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (busy || submissionLock.current || !draftLoaded) return;
+    clearMessages();
     const text_a = composeVariantText(form.variant_a);
     const text_b = composeVariantText(form.variant_b);
     const img_a = imagePayloadFromVariant(form.variant_a);
     const img_b = imagePayloadFromVariant(form.variant_b);
-    if ((!text_a && !img_a) || (!text_b && !img_b)) {
-      setErr("각 변형마다 텍스트 또는 이미지(URL/파일 업로드) 중 하나 이상 필요합니다.");
-      return;
+    for (const side of ["a", "b"] as const) {
+      const variant = form[side === "a" ? "variant_a" : "variant_b"];
+      const image = imagePayloadFromVariant(variant);
+      const label = side.toUpperCase() + "안";
+      if (!variant.text.trim() && !image) return validationError(`v${side}-text`, label + (DEMO ? "에 문구를 입력하세요." : "에 문구를 입력하거나 이미지를 추가하세요."));
+      if (charCount(variant.text) > 2000) return validationError(`v${side}-text`, label + "을 2,000자 이내로 줄여 주세요.");
+      if (image?.type === "url" && !/^https?:\/\//i.test(image.value)) {
+        return validationError(`v${side}-img-url`, label + "의 이미지 주소는 http 또는 https로 시작해야 합니다.");
+      }
     }
-    if (form.persona_filter.age_min > form.persona_filter.age_max) {
-      setErr("나이 범위가 올바르지 않습니다.");
-      return;
+    if (sameText) return validationError("vb-text", "두 문구가 같아요. B안을 다르게 입력하세요.");
+    if (charCount(form.context) > 4000) return validationError("ab-context", "상황 설명은 4,000자 이내로 입력하세요.");
+    if (combined > form.max_context_chars) {
+      return validationError("ab-context", `두 문구와 상황 설명을 합쳐 ${form.max_context_chars.toLocaleString()}자까지 입력할 수 있습니다.`);
+    }
+    if (weighted && weightTotal(form.metric_weights) <= 0) return validationError("weight-interest", "가중치를 하나 이상 0보다 크게 지정하세요.");
+    if (imageMismatch) return validationError("evaluator", "이미지를 평가하려면 이미지 지원 모델을 선택하세요.");
+    if (decisions && !decisionsKey.trim()) return validationError("decisions-api-key", "OpenAI API 키를 입력하세요.");
+    if (!fixed && form.persona_filter.age_min > form.persona_filter.age_max) return validationError("pf-age-min", "나이 범위를 확인하세요.");
+    const bad = e.currentTarget.querySelector<HTMLInputElement>(":invalid:not(fieldset)");
+    if (bad) {
+      const label = bad.labels?.[0]?.textContent ?? "입력값";
+      return validationError(bad.id, label + "을 확인하세요. " + bad.validationMessage);
     }
     const ageMin = form.persona_filter.age_min;
     const ageMax = form.persona_filter.age_max;
-    if (isRetrievalBelowMaxPersonas(form.max_personas, form.retrieval_k_per_bucket, ageMin, ageMax)) {
+    if (!DEMO && !fixed && isRetrievalBelowMaxPersonas(form.max_personas, form.retrieval_k_per_bucket, ageMin, ageMax)) {
       const fetchN = effectiveRetrievalCandidateCount(
         form.max_personas,
         form.retrieval_k_per_bucket,
@@ -509,36 +456,44 @@ export default function NewJobPage() {
         ageMax,
       );
       const proceed = window.confirm(
-        `연령 버킷별 검색 풀(버킷당 ${form.retrieval_k_per_bucket}명 × 활성 버킷)이 ` +
-          `최대 페르소나(${form.max_personas})보다 작을 수 있습니다.\n\n` +
-          `라운드로빈으로 채울 수 있는 후보는 약 ${fetchN}명 수준입니다. ` +
-          `DB·필터 조건에 따라 목표 인원을 못 채울 수 있습니다.\n\n` +
-          `보통은 (버킷당 검색 수 × 활성 연령 버킷) ≥ 최대 페르소나를 권장합니다. 그래도 접수할까요?`,
+        `현재 검색 조건으로는 최대 ${fetchN}명을 모을 수 있어 추천이 보류됩니다. 그래도 실행할까요?`,
       );
       if (!proceed) return;
     }
+    submissionLock.current = true;
     setLoading(true);
     try {
       const { variant_a: _va, variant_b: _vb, ...jobPayload } = form;
       const body: Record<string, unknown> = {
-        ...jobPayload,
+        ...(DEMO ? {
+          evaluator: "mock",
+          primary_metric: form.primary_metric,
+          sampling_mode: form.sampling_mode,
+          seed: form.seed,
+        } : jobPayload),
+        title: form.title.trim() || autoTitle,
         text_a,
         text_b,
-        persona_filter: {
-          ...form.persona_filter,
-          province: form.persona_filter.province === "전체" ? "" : form.persona_filter.province,
-          district: form.persona_filter.district === "전체" ? "" : form.persona_filter.district,
-        },
+        persona_filter: estimateFilter,
+        metric_weights: customWeights ? form.metric_weights : undefined,
+        cohort_job_id: form.cohort_job_id ?? undefined,
+        max_personas: Math.max(8, form.max_personas),
+        use_llm_task_queue: needsQueue || form.use_llm_task_queue,
       };
-      if (img_a) body.image_a = img_a;
-      if (img_b) body.image_b = img_b;
-      const res = await apiPost<{ id: number }>("/jobs", body);
-      setOk(
-        `작업 #${res.id}이(가) 접수되었습니다. 페르소나 매칭(벡터 검색)은 서버에서 진행되며, 잠시 후 작업 큐에서 매칭 중 → 대기 상태로 바뀝니다.`,
+      if (!DEMO && img_a) body.image_a = img_a;
+      if (!DEMO && img_b) body.image_b = img_b;
+      const res = await apiPost<{ id: number }>(
+        "/jobs", body, decisions ? { "X-OpenAI-API-Key": decisionsKey.trim() } : undefined
       );
+      setDecisionsKey("");
+      if (!fromJobId) {
+        try { sessionStorage.removeItem(SESSION_KEY); } catch { /* optional draft */ }
+      }
+      startNavigation(() => router.push(`/jobs/${res.id}`));
     } catch (e: unknown) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(errorMessage(e));
     } finally {
+      submissionLock.current = false;
       setLoading(false);
     }
   }
@@ -557,23 +512,26 @@ export default function NewJobPage() {
   };
 
   const onVariantImageFile = async (which: "variant_a" | "variant_b", side: VariantSide, f: File) => {
-    setJobImagePreviews((prev) => ({ ...prev, [side]: null }));
-    setImagePreviewBlob(side, f);
+    if (f.size > 2 * 1024 * 1024 || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(f.type)) {
+      validationError("v" + side + "-text", "2MB 이하의 PNG, JPG, WebP, GIF 파일을 선택하세요.");
+      return;
+    }
     setUploadBusy(side);
     setErr(null);
     try {
       const { asset_ref } = await apiUploadJobAsset(f);
+      setJobImagePreviews(prev => ({ ...prev, [side]: null }));
+      setImagePreviewBlob(side, f);
       updateVariant(which, { image_asset_ref: asset_ref, image_url: "" });
     } catch (ex: unknown) {
-      clearImagePreview(side);
-      setErr(ex instanceof Error ? ex.message : String(ex));
+      validationError("v" + side + "-text", errorMessage(ex));
     } finally {
       setUploadBusy(null);
     }
   };
 
-  const previewA = resolveVariantPreviewSrc("a", form.variant_a, imagePreviews.a, jobImagePreviews.a);
-  const previewB = resolveVariantPreviewSrc("b", form.variant_b, imagePreviews.b, jobImagePreviews.b);
+  const previewA = resolveVariantPreviewSrc(form.variant_a, imagePreviews.a, jobImagePreviews.a);
+  const previewB = resolveVariantPreviewSrc(form.variant_b, imagePreviews.b, jobImagePreviews.b);
 
   const retrievalBelowMax = isRetrievalBelowMaxPersonas(
     form.max_personas,
@@ -588,606 +546,226 @@ export default function NewJobPage() {
     form.persona_filter.age_max,
   );
 
+  function swapVariants() {
+    clearMessages();
+    setReplacement(null);
+    setEditorVersion(version => version + 1);
+    setForm(prev => ({ ...prev, variant_a: prev.variant_b, variant_b: prev.variant_a }));
+    setImagePreviews(({ a, b }) => ({ a: b, b: a }));
+    setJobImagePreviews(({ a, b }) => ({ a: b, b: a }));
+  }
+
+  function editor(side: VariantSide) {
+    const which = side === "a" ? "variant_a" : "variant_b";
+    const field = "v" + side;
+    return <VariantEditor
+      key={side + editorVersion} side={side} variant={form[which]} preview={side === "a" ? previewA : previewB}
+      disabled={busy} busy={uploadBusy === side}
+      error={invalid?.startsWith(field + "-") && err ? err :
+        charCount(form[which].text) > 2000 ? "2,000자 이내로 줄여 주세요." :
+        side === "b" && sameText ? "두 문구가 같아요. 한쪽을 다르게 입력하세요." : undefined}
+      onText={text => { setReplacement(null); updateVariant(which, { text }); }}
+      onImage={value => {
+        clearMessages();
+        setReplacement(null);
+        if (DEMO) return;
+        if (typeof value === "string") onVariantImageUrlChange(which, side, value);
+        else void onVariantImageFile(which, side, value);
+      }} />;
+  }
+
+  const tooLong = combined > form.max_context_chars;
+  const hasText = !!(form.variant_a.text || form.variant_b.text || form.context);
+  const total = form.max_personas * 2;
+  const sampleLabel = DEMO
+    ? `${fixed ? "#" + form.cohort_job_id + " 고정 표본 · " : ""}${form.max_personas}명 · ${form.persona_filter.age_min}~${form.persona_filter.age_max}세`
+    : audienceLabel(form);
+  const advancedModel = form.evaluator === "openai" || form.evaluator === "ollama";
+  const goal = <ExperimentGoal goal={form.primary_metric} weights={form.metric_weights}
+    onGoal={primary_metric => setForm(prev => ({ ...prev, primary_metric, use_llm_task_queue: true }))}
+    onWeights={metric_weights => setForm(prev => ({ ...prev, metric_weights, use_llm_task_queue: true }))} />;
+
   return (
-    <form id="new-job" onSubmit={onSubmit}>
-      <div className="page-header">
+    <form id="new-job" className={styles.form} onSubmit={onSubmit} noValidate
+      onChangeCapture={event => {
+        if (!(event.target as HTMLElement).closest("dialog")) clearMessages();
+      }}
+      onFocusCapture={event => {
+        const element = event.target;
+        if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) ||
+            element.closest("dialog") || window.innerWidth > 1150) return;
+        const rect = element.getBoundingClientRect();
+        const footer = document.getElementById("job-actions")?.getBoundingClientRect();
+        if (rect.top < 68 || (footer && rect.bottom > footer.top - 8)) {
+          element.scrollIntoView({ block: "center" });
+        }
+      }}
+      onKeyDown={event => {
+        if (event.key !== "Enter" || event.nativeEvent.isComposing || (event.target as HTMLElement).closest("dialog")) return;
+        if ((event.ctrlKey || event.metaKey) && !event.repeat) {
+          event.preventDefault();
+          event.currentTarget.requestSubmit();
+        } else if (event.target instanceof HTMLInputElement && event.target.type !== "radio") {
+          event.preventDefault();
+        }
+      }}>
+      <header className={styles.pageHeading}>
         <div>
-          <h1 className="h1">테스트 설정 — 단문 · 이미지 A/B</h1>
-          <p className="lede">
-            안 A 와 안 B 를 텍스트·이미지로 구성합니다. 변형마다 텍스트만, 이미지만, 또는 둘 다 넣을 수 있습니다.
-          </p>
+          <h1>새 A/B 검증</h1>
+          <p>{DEMO ? "두 문구를 입력하거나 예시를 골라 통계 리포트를 체험하세요." : "두 문구만 입력하면 기본 설정으로 바로 비교할 수 있어요."}</p>
         </div>
-      </div>
+        <div className={styles.actions}>
+          <button type="button" className={styles.ghost} disabled={!draftLoaded || busy} onClick={reset}>
+            <Icon name="reset" />초기화
+          </button>
+          <button type="button" className={styles.outline} disabled={!draftLoaded || busy} onClick={saveDraft}>
+            <Icon name="save" />임시 저장
+          </button>
+        </div>
+      </header>
 
-      <div className="split-grid" style={{ marginBottom: 24 }}>
-        <div className="split-panel">
-          <div className="split-panel-header">
-            <span className="tag">Variant A (컨트롤)</span>
-            <span className="variant-chip variant-chip--success">
-              <span className="material-symbols-outlined" style={{ fontVariationSettings: '"FILL" 1' }}>
-                trending_up
-              </span>
-              기준 안
-            </span>
-          </div>
-          <div className="split-panel-inner">
-            <div className="split-panel-fields">
-              <div>
-                <label className="field-label-human" htmlFor="va-text">
-                  텍스트
-                </label>
-                <textarea
-                  id="va-text"
-                  rows={6}
-                  value={form.variant_a.text}
-                  onChange={(e) => updateVariant("variant_a", { text: e.target.value })}
-                  placeholder="평가 대상 단문을 입력하세요. 헤드라인·본문·CTA 가 한 변형에 모두 포함되어 있다면 줄바꿈으로 구분해도 됩니다. (예: 제품 설명, 공지 문구, UI 카피, 광고 카피 등)"
-                />
-              </div>
-              <div>
-                <label className="field-label-human" htmlFor="va-img-url">
-                  이미지 URL (선택)
-                </label>
-                <input
-                  id="va-img-url"
-                  type="url"
-                  inputMode="url"
-                  value={form.variant_a.image_url}
-                  onChange={(e) => onVariantImageUrlChange("variant_a", "a", e.target.value)}
-                  placeholder="https://..."
-                  autoComplete="off"
-                />
-              </div>
-              <div>
-                <label className="field-label-human" htmlFor="va-img-file">
-                  이미지 파일 (선택)
-                </label>
-                <input
-                  id="va-img-file"
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
-                  disabled={uploadBusy !== null}
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    e.target.value = "";
-                    if (!f) return;
-                    await onVariantImageFile("variant_a", "a", f);
-                  }}
-                />
-                <VariantImagePreview
-                  src={previewA}
-                  alt="Variant A 이미지 미리보기"
-                  busy={uploadBusy === "a"}
-                  attached={Boolean(form.variant_a.image_asset_ref || jobImagePreviews.a)}
-                />
-              </div>
+      {cloneLoading && <div role="status" className={styles.notice}>작업 #{fromJobId}의 내용과 설정을 불러오고 있습니다…</div>}
+      {ok && <div role="status" className={styles.notice}>
+        <Icon name="check" />{ok}
+        {replacement && <button type="button" className={styles.ghost} onClick={() => {
+          setForm(prev => ({ ...prev, ...replacement }));
+          setReplacement(null);
+          clearMessages();
+        }}>되돌리기</button>}
+      </div>}
+      <fieldset disabled={cloneLoading || loading || navigating} className={styles.layout}>
+        <div className={styles.left}>
+          <section className={styles.sheet} aria-labelledby="compare-title">
+            <div className={styles.heading}>
+              <h2 id="compare-title">비교할 내용</h2>
+              <InputTools hasText={hasText} disabled={busy} onApply={pair => {
+                clearMessages();
+                setReplacement(hasText ? { context: form.context, variant_a: form.variant_a, variant_b: form.variant_b } : null);
+                setForm(prev => ({
+                  ...prev, context: pair.context ?? prev.context,
+                  variant_a: { ...prev.variant_a, text: pair.a },
+                  variant_b: { ...prev.variant_b, text: pair.b },
+                }));
+                setOk(pair.context ? "예시를 적용했습니다. 자유롭게 수정하세요." : "A안과 B안에 문구를 나눠 넣었습니다.");
+                revealInput("va-text");
+              }} />
             </div>
-          </div>
-        </div>
-
-        <div className="split-panel">
-          <div className="split-panel-header split-panel-header--challenger">
-            <span className="tag">Variant B (챌린저)</span>
-            <span className="variant-chip variant-chip--hypothesis">
-              <span className="material-symbols-outlined">science</span>
-              비교 · 가설 검증
-            </span>
-          </div>
-          <div className="split-panel-inner">
-            <div className="split-panel-fields">
-              <div>
-                <label className="field-label-human" htmlFor="vb-text">
-                  텍스트
-                </label>
-                <textarea
-                  id="vb-text"
-                  className="input-variant-b"
-                  rows={6}
-                  value={form.variant_b.text}
-                  onChange={(e) => updateVariant("variant_b", { text: e.target.value })}
-                  placeholder="비교군 단문을 입력하세요. 헤드라인·본문·CTA 가 한 변형에 모두 포함되어 있다면 줄바꿈으로 구분해도 됩니다."
-                />
-              </div>
-              <div>
-                <label className="field-label-human" htmlFor="vb-img-url">
-                  이미지 URL (선택)
-                </label>
-                <input
-                  id="vb-img-url"
-                  className="input-variant-b"
-                  type="url"
-                  inputMode="url"
-                  value={form.variant_b.image_url}
-                  onChange={(e) => onVariantImageUrlChange("variant_b", "b", e.target.value)}
-                  placeholder="https://..."
-                  autoComplete="off"
-                />
-              </div>
-              <div>
-                <label className="field-label-human" htmlFor="vb-img-file">
-                  이미지 파일 (선택)
-                </label>
-                <input
-                  id="vb-img-file"
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
-                  disabled={uploadBusy !== null}
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    e.target.value = "";
-                    if (!f) return;
-                    await onVariantImageFile("variant_b", "b", f);
-                  }}
-                />
-                <VariantImagePreview
-                  src={previewB}
-                  alt="Variant B 이미지 미리보기"
-                  busy={uploadBusy === "b"}
-                  attached={Boolean(form.variant_b.image_asset_ref || jobImagePreviews.b)}
-                />
-              </div>
+            <div className={styles.pair}>
+              {editor("a")}
+              <button className={styles.swap} type="button" onClick={swapVariants}
+                aria-label="A안과 B안 맞바꾸기" title="A안과 B안 맞바꾸기" disabled={busy}>
+                <Icon name="swap" size={20} />
+              </button>
+              {editor("b")}
             </div>
-          </div>
-        </div>
-      </div>
 
-      <div className="targeting-card">
-        <div className="targeting-card-head">
-          <span className="material-symbols-outlined" aria-hidden>
-            target
-          </span>
-          <div>
-            <h4>타깃팅 · 페르소나 필터</h4>
-            <p className="nemotron-targeting-sub muted">
-              인구통계·가구 필드 값은 Nvidia{" "}
-              <a href="https://huggingface.co/datasets/nvidia/Nemotron-Personas-Korea" target="_blank" rel="noreferrer">
-                Nemotron-Personas-Korea
-              </a>{" "}
-              데이터와 동일한 라벨을 사용합니다 (벡터DB 재빌드 후 적용).
-            </p>
-            {personaMeta?.vectordb_hint ? <p className="nemotron-targeting-sub muted">{personaMeta.vectordb_hint}</p> : null}
-          </div>
-        </div>
-        <div className="msg" style={{ marginBottom: 14 }}>
-          {populationLoading ? (
-            <span className="muted">예상 모수 계산 중…</span>
-          ) : populationErr ? (
-            <span className="muted">예상 모수를 불러오지 못했습니다.</span>
-          ) : (
-            <span>
-              예상 모수{" "}
-              <strong>
-                {populationEstimate !== null
-                  ? `${populationEstimate.toLocaleString()}${populationCapped ? "+" : ""}`
-                  : "-"}
-              </strong>{" "}
-              명
-              {populationCapped ? " (빠른 추정 하한)" : ""}
-              {populationEstimate !== null && populationEstimate < form.max_personas
-                ? " · 현재 최대 페르소나보다 적어 표본이 부족할 수 있습니다."
-                : ""}
-            </span>
-          )}
-        </div>
-        <div className="logic-rule-row">
-          <span className="logic-badge-if">IF</span>
-          <div className="logic-rule-grow">
-            <span className="field-label-human" style={{ marginBottom: 0, flex: "0 0 auto" }}>
-              성별
-            </span>
-            <select
-              className="logic-select-op"
-              aria-label="연산자"
-              disabled
-              value="equals"
-            >
-              <option value="equals">일치</option>
-            </select>
-            <select
-              value={form.persona_filter.sex}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  persona_filter: {
-                    ...form.persona_filter,
-                    sex: e.target.value as FormState["persona_filter"]["sex"],
-                  },
-                })
-              }
-            >
-              <option value="all">전체</option>
-              <option value="남자">남자</option>
-              <option value="여자">여자</option>
-            </select>
-          </div>
-        </div>
-        <div className="logic-rule-row">
-          <span className="logic-badge-if">IF</span>
-          <div className="logic-rule-grow">
-            <span className="field-label-human" style={{ marginBottom: 0, flex: "0 0 auto" }}>
-              나이
-            </span>
-            <select className="logic-select-op" aria-label="연산자" disabled value="between">
-              <option value="between">범위</option>
-            </select>
-            <input
-              type="number"
-              min={19}
-              max={59}
-              value={form.persona_filter.age_min}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  persona_filter: { ...form.persona_filter, age_min: Number(e.target.value) },
-                })
-              }
-            />
-            <span style={{ color: "var(--outline)" }}>—</span>
-            <input
-              type="number"
-              min={19}
-              max={59}
-              value={form.persona_filter.age_max}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  persona_filter: { ...form.persona_filter, age_max: Number(e.target.value) },
-                })
-              }
-            />
-          </div>
-        </div>
-        <div className="targeting-split" />
+            {imageMismatch && <div role="alert" className={styles.imageHint}>
+              <span>이미지를 평가하려면 비전 모델이 필요합니다.</span>
+              <button type="button" onClick={() => { chooseModel("openai"); revealInput("llm-model"); }}>
+                OpenAI 호환 모델 설정
+              </button>
+            </div>}
 
-        <p className="field-label-human" style={{ marginBottom: 10 }}>
-          Nemotron 카테고리 (선택 시에만 필터 적용)
-        </p>
-        {!personaMeta ? (
-          <p className="muted small">필터 목록을 불러오는 중이거나 API에 연결되지 않았습니다.</p>
-        ) : null}
-        <div className="nemotron-filter-grid">
-          {(personaMeta?.enum_fields ?? []).map((field) => (
-            <div key={field.key}>
-              <label className="field-label-human" htmlFor={`pf-${field.key}`}>
-                {field.label}
-              </label>
-              <select
-                id={`pf-${field.key}`}
-                value={(() => {
-                  const raw = (form.persona_filter as Record<string, unknown>)[field.key];
-                  return typeof raw === "string" ? raw : "";
-                })()}
-                onChange={(e) =>
-                  setForm({
-                    ...form,
-                    persona_filter: {
-                      ...form.persona_filter,
-                      [field.key]: e.target.value,
-                    } as FormState["persona_filter"],
-                  })
-                }
-              >
-                <option value="">선택 안 함</option>
-                {field.options.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
+            <div className={styles.context}>
+              <label htmlFor="ab-context">어디에 쓰는 문구인가요? <span>선택</span></label>
+              <textarea id="ab-context" rows={2} placeholder="예) 무료 체험을 마친 직장인에게 보여줄 구독 안내 문구"
+                value={form.context} aria-invalid={tooLong || charCount(form.context) > 4000}
+                onChange={e => { setReplacement(null); setForm({ ...form, context: e.target.value }); }} />
+              {tooLong || charCount(form.context) > 4000 ? <small className={styles.danger}>
+                상황 설명은 4,000자, 두 문구와 합쳐 {form.max_context_chars.toLocaleString()}자까지 입력하세요.
+              </small> : null}
+            </div>
+            <div className={styles.name}>
+              <label htmlFor="job-title">검증 이름 <span>선택</span></label>
+              <input id="job-title" type="text" value={form.title}
+                placeholder={hasText || hasImages ? autoTitle : "비워 두면 입력한 내용으로 자동 생성됩니다"}
+                onChange={e => setForm({ ...form, title: e.target.value })} />
+            </div>
+          </section>
+          <details className={styles.section} id="audience-details"
+            onToggle={e => setShowAudience(e.currentTarget.open)}>
+            <summary id="audience-summary">
+              <Icon name="people" size={21} /><strong>평가 대상</strong>
+              <span>{sampleLabel}</span><Icon name="down" size={19} />
+            </summary>
+            <div className={styles.detailBody}>
+              <ExperimentAudience {...{form, setForm, regions, personaMeta, sources, sourceError, selectCohort,
+                populationEstimate, populationCapped, populationLoading, populationErr}} />
+            </div>
+          </details>
+          {!DEMO && <details className={styles.section} id="advanced-details">
+            <summary id="advanced-summary">
+              <Icon name="settings" size={21} /><strong>고급 설정</strong>
+              <span>{advancedModel ? "모델 연결 · " : ""}표본 추출 · 평가 처리</span><Icon name="down" size={19} />
+            </summary>
+            <div className={styles.detailBody}>
+              <AdvancedJobOptions {...{form, setForm, needsQueue}} />
+            </div>
+          </details>}
+        </div>
+
+        <aside className={styles.rail} aria-label="검증 설정">
+          <div className={styles.settings}>
+            <h2>검증 설정</h2>
+            <div className={styles.goal}>{goal}</div>
+            {DEMO ? (
+              <div className={styles.model}>
+                <strong>텍스트 모의 평가</strong>
+                <small>실제 AI 호출과 과금 없이 예시 점수를 만듭니다. 실제 고객의 반응을 예측하는 용도로 사용할 수 없습니다.</small>
+              </div>
+            ) : <div className={styles.model}>
+              <label htmlFor="evaluator">평가 모델</label>
+              <select id="evaluator" value={form.evaluator} onChange={e => chooseModel(e.target.value)}>
+                <option value="laya">LAYA · 로컬</option>
+                <option value="openai_decisions">OpenAI Decisions</option>
+                <option value="openai">OpenAI 호환 · 이미지 지원</option>
+                {form.evaluator === "ollama" && <option value="ollama">Ollama</option>}
+                <option value="mock">모의 평가</option>
               </select>
+              {decisions ? (
+                <div className={styles.credentials}>
+                  <label htmlFor="decisions-api-key">OpenAI API 키</label>
+                  <input id="decisions-api-key" type="password" value={decisionsKey} required
+                    autoComplete="off" spellCheck={false} aria-invalid={invalid === "decisions-api-key"}
+                    aria-describedby="decisions-help" placeholder="이 검증에만 사용됩니다"
+                    onChange={e => setDecisionsKey(e.target.value)} />
+                  <small id="decisions-help">
+                    두 문구와 상황, 합성 페르소나를 OpenAI로 전송합니다. gpt-6-luna를 최대 <b>{total}회</b> 호출하며 과금됩니다.
+                    첫 요청이 성공하면 최대 {Math.min(total, form.eval_concurrency)}개씩 전송합니다.
+                    키는 초안에 저장되지 않습니다.
+                  </small>
+                </div>
+              ) : advancedModel ? <small>
+                {hasImages && "이미지 입력을 지원하는 모델인지 확인하세요. "}
+                <button type="button" onClick={() => revealInput("llm-model")}>모델 연결 설정</button>
+              </small> : <small>{form.evaluator === "mock" ? "샘플 결과로 화면을 확인합니다." : "로컬 서버에서 텍스트만 평가합니다."}</small>}
+            </div>}
+            <div className={styles.recap}>
+              <div><span>평가 대상</span><button type="button" onClick={() => {
+                const details = document.getElementById("audience-details") as HTMLDetailsElement;
+                details.open = true;
+                revealInput("audience-summary");
+              }}>변경</button></div>
+              <strong>{sampleLabel}</strong>
+              {!DEMO && !fixed && retrievalBelowMax && <p className={styles.danger}>
+                최대 {retrievalFetchEstimate}명을 찾을 수 있어요. 고급 설정에서 검색 인원을 늘려 주세요.
+              </p>}
             </div>
-          ))}
-        </div>
-        <div style={{ marginTop: 16 }}>
-          <label className="field-label-human" htmlFor="pf-occupation">
-            직업 키워드 (부분 일치)
-          </label>
-          <input
-            id="pf-occupation"
-            type="text"
-            maxLength={personaMeta?.occupation_contains?.max_chars ?? 80}
-            value={form.persona_filter.occupation_contains}
-            onChange={(e) =>
-              setForm({
-                ...form,
-                persona_filter: { ...form.persona_filter, occupation_contains: e.target.value },
-              })
-            }
-            placeholder="예: 간호 / 판매 / 개발"
-            autoComplete="off"
-          />
-          <small className="hint">데이터셋의 직업(occupation) 문자열에 포함되는 표본만 남깁니다.</small>
-        </div>
-
-        <div className="targeting-split" />
-        <div className="nemotron-filter-grid">
-          <div>
-            <label className="field-label-human" htmlFor="pf-province">
-              지역(시/도)
-            </label>
-            <select
-              id="pf-province"
-              value={form.persona_filter.province || "전체"}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  persona_filter: {
-                    ...form.persona_filter,
-                    province: e.target.value === "전체" ? "" : e.target.value,
-                    district: "",
-                  },
-                })
-              }
-            >
-              {provinces.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-            </select>
           </div>
-          <div>
-            <label className="field-label-human" htmlFor="pf-district">
-              지역(시/군/구)
-            </label>
-            <select
-              id="pf-district"
-              value={form.persona_filter.district || "전체"}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  persona_filter: {
-                    ...form.persona_filter,
-                    district: e.target.value === "전체" ? "" : e.target.value,
-                  },
-                })
-              }
-            >
-              {districtOptions.map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-      </div>
-
-      <div className="card" style={{ marginBottom: 24 }}>
-        <label>작업명</label>
-        <input type="text" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
-        <small className="hint">작업 큐와 보고서에서 구분할 이름입니다.</small>
-      </div>
-
-      <div className="card" style={{ marginBottom: 24 }}>
-        <p className="section-title" style={{ marginTop: 0 }}>
-          맥락 설명
-        </p>
-        <label htmlFor="ab-context">무엇을 비교하는지, 어떤 상황·청중에 쓰이는지 자유롭게 적어주세요.</label>
-        <textarea
-          id="ab-context"
-          rows={4}
-          value={form.context}
-          onChange={(e) => setForm({ ...form, context: e.target.value })}
-          placeholder={"예시\n• 신규 가입 화면의 안내 문구 A/B\n• 사내 공지 알림 카피 A/B\n• 이너뷰티 젤리 광고 카피 A/B (30대 여성 타깃)"}
-        />
-        <small className="hint">
-          이 텍스트가 LLM 프롬프트에 그대로 전달되어 페르소나가 안 A·안 B 를 어떤 맥락에서 비교해야 하는지 인지하게 됩니다.
-        </small>
-      </div>
-
-      <div className="card" style={{ marginBottom: 24 }}>
-        <p className="section-title" style={{ marginTop: 0 }}>
-          실행 옵션
-        </p>
-        <div className="row cols-4">
-          <div>
-            <label>프로파일</label>
-            <select value={form.profile} onChange={(e) => setForm({ ...form, profile: e.target.value })}>
-              <option value="small">small</option>
-              <option value="standard">standard</option>
-            </select>
-          </div>
-          <div>
-            <label>평가기</label>
-            <select value={form.evaluator} onChange={(e) => setForm({ ...form, evaluator: e.target.value })}>
-              <option value="openai">openai (OpenAI-호환)</option>
-              <option value="mock">mock</option>
-            </select>
-          </div>
-          <div>
-            <label>최대 페르소나</label>
-            <input
-              type="number"
-              min={8}
-              max={200}
-              value={form.max_personas}
-              onChange={(e) => setForm({ ...form, max_personas: Number(e.target.value) })}
-            />
-          </div>
-          <div>
-            <label>평가 동시성</label>
-            <input
-              type="number"
-              min={1}
-              max={8}
-              value={form.eval_concurrency}
-              onChange={(e) => setForm({ ...form, eval_concurrency: Number(e.target.value) })}
-            />
-          </div>
-        </div>
-        <div className="field-label-with-help" style={{ marginTop: 14 }}>
-          <label htmlFor="retrieval-k-per-bucket">버킷당 검색 수</label>
-          <span className="field-help-wrap">
-            <button
-              type="button"
-              className="field-help-btn"
-              aria-label="버킷당 검색 수 설명 보기"
-            >
-              <span className="material-symbols-outlined" aria-hidden>
-                help
-              </span>
+          <div id="job-actions" className={styles.dock}>
+            {err && <div role="alert" className={styles.errorBox}>{err}</div>}
+            <div className={styles.mobileSummary}>
+              <strong>{fixed ? "고정 " : ""}{form.max_personas}명 · {models[form.evaluator]}</strong>
+              <span>{DEMO ? "예시 점수 · 무료" : decisions ? `최대 ${total}회 과금` : "합성 페르소나 평가"}</span>
+            </div>
+            <button type="submit" className={styles.submit} disabled={busy || !draftLoaded}>
+              {navigating ? "이동 중…" : loading ? "등록 중…" : uploadBusy ? "첨부 중…" : cloneLoading ? "불러오는 중…" : "검증 실행"}
+              {!busy && <Icon name="right" size={19} />}
             </button>
-            <div className="field-help-tooltip field-help-tooltip--field" role="tooltip">
-              <p>
-                <strong>버킷</strong>은 연령대 구간(20·30·40·50대)입니다. 작업 큐는 맥락·안 A·B로{" "}
-                <strong>활성 연령 버킷마다 의미 검색 1회</strong>씩 하고, 버킷당 최대{" "}
-                <strong>버킷당 검색 수</strong>명을 가져온 뒤 <strong>라운드로빈</strong>으로 최대
-                페르소나 수만큼 고릅니다.
-              </p>
-              <p>
-                필터 없이 전 연령이면 4버킷 × rk 후보에서 균등하게 뽑아 20대 치우침을 줄입니다.{" "}
-                <strong>(버킷당 검색 수 × 활성 버킷)이 최대 페르소나보다 작으면</strong> 후보 풀이 부족할 수
-                있습니다.
-              </p>
-              <p className="field-help-tooltip-note">
-                기본 80 · 허용 20~500. API 필드명: <code className="mono">retrieval_k_per_bucket</code>
-              </p>
-            </div>
-          </span>
-        </div>
-        <input
-          id="retrieval-k-per-bucket"
-          type="number"
-          min={20}
-          max={500}
-          value={form.retrieval_k_per_bucket}
-          onChange={(e) => setForm({ ...form, retrieval_k_per_bucket: Number(e.target.value) })}
-        />
-        {retrievalBelowMax ? (
-          <div className="msg warn" role="status">
-            <strong>주의:</strong> 버킷별 검색 풀(버킷당 {form.retrieval_k_per_bucket} × 활성 연령 버킷)이
-            최대 페르소나({form.max_personas})를 채우기에 부족할 수 있습니다. 라운드로빈 후보는 약{" "}
-            <strong>{retrievalFetchEstimate}명</strong> 수준입니다. (버킷당 검색 수 × 활성 버킷) ≥ 최대
-            페르소나를 권장합니다.
+            <small className={styles.shortcut}>Ctrl 또는 ⌘ + Enter로 실행</small>
           </div>
-        ) : null}
-        <div className="check-row">
-          <input
-            type="checkbox"
-            id="use_llm_task_queue"
-            checked={form.use_llm_task_queue}
-            onChange={(e) => setForm({ ...form, use_llm_task_queue: e.target.checked })}
-          />
-          <label htmlFor="use_llm_task_queue" style={{ marginBottom: 0, textTransform: "none", letterSpacing: "normal" }}>
-            LLM 태스크 큐 사용 (페르소나별 LangChain 호출 단위)
-          </label>
-        </div>
-      </div>
-
-      {form.evaluator !== "mock" ? (
-        <details className="card collapsible-advanced-card">
-          <summary className="collapsible-advanced-summary">
-            <span className="tag-advanced">고급</span>
-            <span className="collapsible-advanced-title">LLM 제공자 (OpenAI-호환)</span>
-            <span className="material-symbols-outlined collapsible-advanced-chevron" aria-hidden>
-              expand_more
-            </span>
-          </summary>
-          <div className="collapsible-advanced-body">
-          <p className="muted small" style={{ marginTop: 0 }}>
-            Ollama, OpenAI, OpenRouter, Together, vLLM, llama.cpp 서버 등 OpenAI-호환 엔드포인트를 모두 지원합니다.
-            <br />
-            <strong>API 키는 서버 환경변수 `LLM_API_KEY` 로만 설정합니다.</strong> 폼/DB에 키가 저장되지 않습니다.
-          </p>
-          <div className="row cols-2">
-            <div>
-              <label>Base URL</label>
-              <input
-                type="url"
-                value={form.llm_base_url}
-                onChange={(e) => setForm({ ...form, llm_base_url: e.target.value })}
-                placeholder="예: http://localhost:11434/v1, https://api.openai.com/v1"
-                autoComplete="off"
-              />
-              <small className="hint">비우면 서버 환경변수 `LLM_BASE_URL` 또는 기본값(localhost Ollama) 사용</small>
-            </div>
-            <div>
-              <label>모델</label>
-              <input
-                type="text"
-                value={form.llm_model}
-                onChange={(e) => setForm({ ...form, llm_model: e.target.value })}
-                placeholder="예: gpt-4o-mini, gemma4:e2b-it-q4_K_M, claude-via-proxy/..."
-                autoComplete="off"
-              />
-              <small className="hint">비우면 서버 환경변수 `LLM_MODEL` 또는 기본값 사용</small>
-            </div>
-          </div>
-          <div className="check-row">
-            <input
-              type="checkbox"
-              id="response_format_json"
-              checked={form.response_format_json}
-              onChange={(e) => setForm({ ...form, response_format_json: e.target.checked })}
-              disabled={form.prompt_profile === "compact"}
-            />
-            <label htmlFor="response_format_json" style={{ marginBottom: 0, textTransform: "none", letterSpacing: "normal" }}>
-              JSON 응답 강제 (`response_format`) — OpenAI 계열만 지원. 미지원 모델에서는 무시되거나 오류 가능.
-              {form.prompt_profile === "compact" ? (
-                <span className="muted small"> · compact 프로파일에서는 자동으로 켜집니다.</span>
-              ) : null}
-            </label>
-          </div>
-
-          <div className="row cols-3" style={{ marginTop: 16 }}>
-            <div>
-              <label>프롬프트 프로파일</label>
-              <select
-                value={form.prompt_profile}
-                onChange={(e) => setForm({ ...form, prompt_profile: e.target.value as "full" | "compact" })}
-              >
-                <option value="full">full — 페르소나 raw, 사용자 설정 우선</option>
-                <option value="compact">compact — 핵심 필드만 (토큰 절감)</option>
-              </select>
-              <small className="hint">
-                compact 는 페르소나를 age/sex/occupation/province/district 로 축약하고 reason 길이를 40자로 캡, JSON 강제.
-              </small>
-            </div>
-            <div>
-              <label>페르소나 길이 상한 (max_persona_chars)</label>
-              <input
-                type="number"
-                min={200}
-                max={10000}
-                step={100}
-                value={form.max_persona_chars}
-                onChange={(e) => setForm({ ...form, max_persona_chars: Number(e.target.value) })}
-              />
-              <small className="hint">프롬프트에 들어가는 페르소나 JSON 문자열 상한.</small>
-            </div>
-            <div>
-              <label>입력 누적 길이 상한 (max_context_chars)</label>
-              <input
-                type="number"
-                min={100}
-                max={20000}
-                step={100}
-                value={form.max_context_chars}
-                onChange={(e) => setForm({ ...form, max_context_chars: Number(e.target.value) })}
-              />
-              <small className="hint">text_a + text_b + context 누적 길이가 이 값을 넘으면 거절.</small>
-            </div>
-          </div>
-          </div>
-        </details>
-      ) : null}
-
-      <div className="form-submit-footer" aria-live="polite">
-        {(err || ok) && (
-          <div className="form-submit-footer-messages">
-            {err ? <div className="msg err">{err}</div> : null}
-            {ok ? <div className="msg ok">{ok}</div> : null}
-          </div>
-        )}
-        <div className="form-submit-footer-actions">
-          <button type="button" className="btn secondary" onClick={saveDraft} disabled={!draftLoaded}>
-            임시 저장
-          </button>
-          <button type="submit" className="btn" disabled={loading || !regions}>
-            {loading ? "등록 중…" : "검증 실행"}
-          </button>
-        </div>
-      </div>
+        </aside>
+      </fieldset>
     </form>
   );
 }

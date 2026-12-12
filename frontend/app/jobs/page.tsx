@@ -1,9 +1,12 @@
 import Link from "next/link";
+import { isDemoMode } from "@/lib/demo-mode";
+import { DemoDashboard } from "@/components/DemoDashboard";
 import { JobsListPanel } from "@/components/JobsListPanel";
 import type { QueueStats } from "@/lib/api";
 import { serverApiGet } from "@/lib/server-api";
 
 export default async function JobsPage() {
+  if (isDemoMode()) return <DemoDashboard queue />;
   let stats: QueueStats | null = null;
   let err: string | null = null;
 

@@ -1,0 +1,138 @@
+.panel {
+  --rule: var(--glass-rule, var(--outline-variant));
+  padding: 0 24px;
+  background: var(--glass-panel, var(--surface-container-lowest));
+  border: 1px solid var(--glass-edge, var(--outline-variant));
+  border-radius: 20px;
+  box-shadow: inset 0 1px var(--glass-glint, transparent), 0 6px 24px -12px var(--glass-shadow, #24376024);
+  color: var(--on-surface);
+  line-height: 1.65;
+  min-width: 0;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.panel :is(h2,h3,p,ul,ol,pre,form) { margin: 0; }
+.article { padding-top: 22px; }
+.article h2, .initial > summary {
+  font-size: 18px;
+  line-height: 1.45;
+  letter-spacing: -.025em;
+  font-weight: 700;
+}
+
+.article h3 {
+  color: var(--primary);
+  font-size: 17px;
+  margin: 16px 0 6px;
+}
+
+.article p { white-space: pre-wrap; }
+.article > :last-child:not(details) { margin-bottom: 18px; }
+.panel :is(summary, input, button):focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.panel summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+  padding-block: 13px;
+  font-weight: 600;
+}
+
+.panel summary::-webkit-details-marker { display: none; }
+.panel summary:hover { color: var(--primary); }
+.panel summary::after {
+  content: "";
+  margin: -3px 4px 0 auto;
+  flex: 0 0 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  border-right: 1.7px solid currentColor;
+  border-bottom: 1.7px solid currentColor;
+}
+
+.panel details[open] > summary::after { transform: rotate(225deg); margin-top: 3px; }
+.initial > summary { min-height: 70px; }
+.initial > summary span { color: var(--on-surface-variant); font-size: 12px; font-weight: 500; }
+.fold { border-top: 1px solid var(--rule); }
+.article > :not(details) + .fold { margin-top: 18px; }
+.panel details[open] { padding-bottom: 18px; }
+.panel > .fold:last-of-type > summary { min-height: 56px; color: var(--primary); }
+.panel ul, .panel ol { padding-inline-start: 22px; }
+.panel li + li { margin-top: 5px; }
+
+.panel .note, .panel .warning, .panel .error, .rows, .inputs {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.article .note { margin-top: 5px; }
+.panel .warning, .panel .error {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  color: var(--on-surface);
+  background: var(--glass-input, var(--surface-container-low));
+}
+
+.panel .warning { border: 1px solid var(--rule); }
+.panel > .note, .panel .error { margin: 0 0 18px; }
+.panel .error { color: var(--on-error-container); border-inline-start: 3px solid var(--error); background: var(--error-container); }
+.panel pre, .panel .rows {
+  max-height: 300px;
+  overflow: auto;
+  white-space: pre-wrap;
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--glass-input, var(--surface-container-low));
+}
+
+.panel .rows { margin-top: 10px; padding-left: 36px; }
+.inputs {
+  display: grid;
+  grid-template-columns: auto minmax(0,1fr);
+  gap: 6px 16px;
+  margin: 0 0 12px;
+}
+
+.inputs dt { font-weight: 650; color: var(--on-surface); }
+.inputs dd { margin: 0; white-space: pre-wrap; }
+.settings, .fields { display: grid; gap: 14px; }
+.fields { grid-template-columns: repeat(2, minmax(0,1fr)); }
+.fields label {
+  min-width: 0;
+  margin: 0;
+  text-transform: none;
+  color: var(--on-surface);
+  font-size: 14px;
+  letter-spacing: 0;
+}
+
+.fields :is(input[type="text"],input[type="url"]) {
+  min-width: 0;
+  width: 100%;
+  margin-top: 7px;
+  font: inherit;
+  font-weight: 400;
+  border-radius: 12px;
+  min-height: 44px;
+  padding: 10px 12px;
+  color: var(--on-surface);
+  background: var(--glass-input, var(--surface-container-lowest));
+  border: 1px solid var(--rule);
+}
+
+.actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; }
+.actions button { font-size: 14px; letter-spacing: 0; padding: 10px 16px; min-height: 44px; }
+@media (max-width: 760px) {
+  .panel { padding: 0 16px; }
+  .article { padding-top: 16px; }
+  .initial > summary { min-height: 60px; }
+  .fields { grid-template-columns: minmax(0, 1fr); }
+  .fields :is(input[type="text"],input[type="url"]) { font-size: 16px; }
+  .actions button { flex: 1 1 auto; padding: 10px 12px; }
+}
+@media print {
+  .panel { display: none; }
+}

@@ -1,5 +1,7 @@
 "use client";
 
+import { isDemoMode } from "@/lib/demo-mode";
+
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { BrowserNotificationListener } from "@/components/BrowserNotificationListener";
 import { DemoBanner } from "@/components/DemoBanner";
@@ -47,9 +49,9 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <div className={`app-root${collapsed ? " sidebar-is-collapsed" : ""}${ready ? " shell-ready" : ""}`}>
-      <BrowserNotificationListener />
+      {!isDemoMode() && <BrowserNotificationListener />}
       <Sidebar collapsed={collapsed} onToggle={toggleSidebar} theme={theme} onToggleTheme={toggleTheme} />
-      <TopBar />
+      <TopBar theme={theme} onToggleTheme={toggleTheme} />
       <div className="main-area">
         <DemoBanner />
         <div className="main-inner">{children}</div>
